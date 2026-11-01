@@ -1090,6 +1090,18 @@ describe('daily performance API', () => {
         .toEqual(activeStudents.rows.map(({ id_alumno }) => Number(id_alumno)).sort((left, right) => left - right))
       expect(entries.map(({ rank }) => rank)).toEqual(entries.map((_, index) => index + 1))
     }
+
+    expect((await app.inject({ url: '/api/me/achievements' })).statusCode).toBe(401)
+    const { cookie: winnerCookie } = await login('rank1@test.invalid')
+    const achievements = await app.inject({ url: '/api/me/achievements', headers: authHeaders(winnerCookie) })
+    expect(achievements.statusCode).toBe(200)
+    const previousMonth = await pool.query<{ month: string }>(`SELECT to_char(date_trunc('month', CURRENT_DATE) - INTERVAL '1 month', 'YYYY-MM') AS month`)
+    expect(achievements.json()).toEqual(expect.arrayContaining([
+      { month: previousMonth.rows[0]!.month, category: 'overall', medal: 'GOLD', points: 6 },
+      { month: previousMonth.rows[0]!.month, category: 'forms', medal: 'GOLD', points: 2 },
+    ]))
+    const { cookie: secondCookie } = await login('rank2@test.invalid')
+    expect((await app.inject({ url: '/api/me/achievements', headers: authHeaders(secondCookie) })).json()).toEqual([])
   })
 
   it('rejects the record when two confirmations can no longer be reached', async () => {

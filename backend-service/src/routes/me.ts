@@ -81,6 +81,52 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     return result.rows.map((row) => ({ id: Number(row.id_alumno), name: row.nombre }))
   })
 
+  /** Medallas de los meses ya cerrados: oro, plata y bronce por categoría (los empates comparten puesto). */
+  app.get('/achievements', readLimit, async (request) => {
+    const studentId = requireStudentId(request)
+    const result = await pool.query<{ month: string; category: string; position: number; points: number }>(`
+      WITH monthly AS (
+        SELECT date_trunc('month', d.fecha)::date AS month, d.id_alumno,
+               COUNT(DISTINCT d.id_desempeno) FILTER (WHERE d.asistio_clase)::int AS attendance,
+               COUNT(DISTINCT d.id_desempeno) FILTER (WHERE d.estiramiento)::int AS stretching,
+               COUNT(DISTINCT d.id_desempeno) FILTER (WHERE d.trabajo_fisico)::int AS strength,
+               COUNT(DISTINCT d.id_desempeno) FILTER (WHERE d.trabajo_cardiovascular)::int AS cardio,
+               COUNT(df.id_forma)::int AS forms
+        FROM desempenos_diarios d
+        LEFT JOIN desempeno_formas df ON df.id_desempeno = d.id_desempeno
+        WHERE d.aprobado_en IS NOT NULL
+          AND d.rechazado_en IS NULL
+          AND d.fecha < date_trunc('month', CURRENT_DATE)::date
+        GROUP BY 1, 2
+      ),
+      scores AS (
+        SELECT month, id_alumno, 'attendance' AS category, attendance AS points FROM monthly
+        UNION ALL SELECT month, id_alumno, 'stretching', stretching FROM monthly
+        UNION ALL SELECT month, id_alumno, 'strength', strength FROM monthly
+        UNION ALL SELECT month, id_alumno, 'cardio', cardio FROM monthly
+        UNION ALL SELECT month, id_alumno, 'forms', forms FROM monthly
+        UNION ALL SELECT month, id_alumno, 'overall', attendance + stretching + strength + cardio + forms FROM monthly
+      ),
+      ranked AS (
+        SELECT month, id_alumno, category, points,
+               RANK() OVER (PARTITION BY month, category ORDER BY points DESC)::int AS position
+        FROM scores
+        WHERE points > 0
+      )
+      SELECT to_char(month, 'YYYY-MM') AS month, category, position, points
+      FROM ranked
+      WHERE id_alumno = $1 AND position <= 3
+      ORDER BY month DESC, position, category
+    `, [studentId])
+    const medals = ['GOLD', 'SILVER', 'BRONZE'] as const
+    return result.rows.map((row) => ({
+      month: row.month,
+      category: row.category,
+      medal: medals[row.position - 1]!,
+      points: row.points,
+    }))
+  })
+
   app.get('/profile', readLimit, async (request) => {
     const user = requireUser(request)
     if (user.studentId === null) throw new ApiError(404, 'Esta cuenta no tiene ficha de alumno')
