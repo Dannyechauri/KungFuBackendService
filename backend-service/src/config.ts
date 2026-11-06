@@ -29,7 +29,7 @@ function parseTrustedProxies(value: string | undefined): string[] | undefined {
 }
 
 export const config = {
-  host: process.env.HOST ?? (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1'),
+  host: process.env.HOST ?? '0.0.0.0',
   port: positiveInteger(process.env.PORT, 8080),
   nodeEnv: process.env.NODE_ENV ?? 'development',
   databaseUrl: process.env.DATABASE_URL,
