@@ -752,7 +752,7 @@ describe('auth and backwards-compatible database API', () => {
 
     try {
       expect((await changePassword(undefined, { currentPassword: 'test-password-123', newPassword: 'new-test-password' })).statusCode).toBe(401)
-      expect((await changePassword(studentCookie, { currentPassword: 'incorrect-password', newPassword: 'new-test-password' })).statusCode).toBe(401)
+      expect((await changePassword(studentCookie, { currentPassword: 'incorrect-password', newPassword: 'new-test-password' })).statusCode).toBe(403)
       expect((await changePassword(studentCookie, { currentPassword: 'test-password-123', newPassword: 'short' })).statusCode).toBe(400)
 
       const studentChange = await changePassword(studentCookie, {
@@ -862,7 +862,7 @@ describe('daily performance API', () => {
     ]))
 
     const payload = {
-      date: '2093-02-14',
+      date: '2001-02-14',
       physicalWork: true,
       cardioWork: true,
       stretching: true,
@@ -872,6 +872,9 @@ describe('daily performance API', () => {
     }
 
     expect((await app.inject({ method: 'POST', url: '/api/performance/records', payload })).statusCode).toBe(401)
+    expect((await app.inject({
+      method: 'POST', url: '/api/performance/records', headers: authHeaders(studentCookie), payload: { ...payload, date: '2999-01-01' },
+    })).statusCode).toBe(400)
     const created = await app.inject({
       method: 'POST', url: '/api/performance/records', headers: authHeaders(studentCookie), payload,
     })
@@ -976,7 +979,7 @@ describe('daily performance API', () => {
       url: '/api/performance/records',
       headers: authHeaders(cookie),
       payload: {
-        date: '2093-02-16',
+        date: '2001-02-16',
         physicalWork: true,
         cardioWork: false,
         stretching: false,
@@ -991,7 +994,7 @@ describe('daily performance API', () => {
       url: '/api/performance/records',
       headers: authHeaders(cookie),
       payload: {
-        date: '2093-02-15',
+        date: '2001-02-15',
         physicalWork: true,
         cardioWork: false,
         stretching: false,
@@ -1117,7 +1120,7 @@ describe('daily performance API', () => {
       url: '/api/performance/records',
       headers: authHeaders(studentCookie),
       payload: {
-        date: '2093-02-17',
+        date: '2001-02-17',
         physicalWork: true,
         cardioWork: false,
         stretching: false,
@@ -1168,7 +1171,7 @@ describe('administrative performance resolution', () => {
   it.each(['CONFIRMED', 'REJECTED'] as const)('resolves an open request as %s without waiting for witnesses', async (decision) => {
     const adminCookie = latestAdminCookie ?? (await login('admin@test.invalid')).cookie
     const payload = {
-      date: decision === 'CONFIRMED' ? '2093-03-01' : '2093-03-02',
+      date: decision === 'CONFIRMED' ? '2001-03-01' : '2001-03-02',
       physicalWork: true, cardioWork: false, stretching: false, attendedClass: false,
       formIds: [], confirmerIds: [ids.instructorStudent, ids.secondInstructorStudent],
     }

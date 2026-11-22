@@ -20,6 +20,11 @@ const recordInput = z.object({
   confirmerIds: z.array(identifier).min(2).max(100),
 }).strict()
 const confirmationInput = z.object({ decision: z.enum(['CONFIRMED', 'REJECTED']) }).strict()
+const schoolDateFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit' })
+/** Fecha de hoy en la escuela (Madrid) como YYYY-MM-DD, comparable como texto con input.date. */
+function schoolToday() {
+  return schoolDateFormatter.format(new Date())
+}
 const readLimit = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } }
 const writeLimit = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }
 
@@ -203,6 +208,7 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
     const parsed = recordInput.safeParse(request.body)
     if (!parsed.success) throw new ApiError(400, 'Revisa la fecha, la actividad física y selecciona al menos dos confirmantes.')
     const input = parsed.data
+    if (input.date > schoolToday()) throw new ApiError(400, 'No se puede registrar el desempeño de un día que aún no ha llegado.')
     const confirmerIds = [...new Set(input.confirmerIds)]
     const formIds = [...new Set(input.formIds)]
     if (confirmerIds.length < 2 || confirmerIds.includes(user.studentId)) {

@@ -51,7 +51,8 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       const currentHash = account.rows[0]?.password_hash
       if (!currentHash) throw new ApiError(404, 'No se encontró la cuenta.')
       if (!await bcrypt.compare(parsed.data.currentPassword, currentHash)) {
-        throw new ApiError(401, 'La contraseña actual no es correcta.')
+        // 403 y no 401: la sesión es válida, lo incorrecto es la contraseña actual.
+        throw new ApiError(403, 'La contraseña actual no es correcta.')
       }
 
       const newHash = await hashPassword(parsed.data.newPassword)
