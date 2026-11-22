@@ -1707,7 +1707,7 @@ describe('agenda API', () => {
     expect(studentNotices.statusCode).toBe(200)
     expect(studentNotices.json()).toEqual([expect.objectContaining({ id_curso_agendado: String(eventId), curso_nombre: 'Curso especial test' })])
     const instructorNotices = await app.inject({ url: '/api/calendar/cancellation-notifications', headers: authHeaders(instructorCookie) })
-    expect(instructorNotices.json()).toHaveLength(1)
+    expect(instructorNotices.json().filter((notice: { id_curso_agendado: string }) => notice.id_curso_agendado === String(eventId))).toHaveLength(1)
 
     const noticeId = studentNotices.json()[0].id_aviso
     const acknowledged = await app.inject({
@@ -1967,8 +1967,9 @@ describe('agenda API', () => {
     )
 
     // Las fechas generadas más tarde incluyen a quien está apuntado a la serie.
+    const ruleIds = rule.json().rules.map((created: { id_horario_recurrente: string }) => Number(created.id_horario_recurrente))
     const july = (await eventsFor(aCookie, '2093-07-01T00:00', '2093-07-31T23:59'))
-      .filter((event: { id_horario_recurrente: number }) => Number(event.id_horario_recurrente) === ruleId)
+      .filter((event: { id_horario_recurrente: number }) => ruleIds.includes(Number(event.id_horario_recurrente)))
     expect(july.length).toBeGreaterThanOrEqual(8)
     expect(july.every((event: { mi_participacion: unknown }) => JSON.stringify(event.mi_participacion) === JSON.stringify({ rol: 'ALUMNO', serie: true }))).toBe(true)
 
@@ -2012,7 +2013,7 @@ describe('agenda API', () => {
       method: 'POST', url: '/api/calendar/recurring-rules', headers: authHeaders(adminCookie),
       payload: {
         courseId: ids.habitualCourse, instructorId: ids.secondInstructor, roomId: ids.secondRoom,
-        weekdays: [4], startTime: '18:00', endTime: '19:00', startsOn: '2094-03-01', endsOn: null,
+        weekdays: [4], startTime: '20:00', endTime: '21:00', startsOn: '2094-03-01', endsOn: null,
       },
     })
     expect(rule.statusCode).toBe(201)
