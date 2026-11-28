@@ -47,6 +47,11 @@ export const config = {
 export function createDatabaseUrl() {
   if (config.databaseUrl) return config.databaseUrl
 
+  const localDatabaseHosts = ['127.0.0.1', 'localhost', '::1', '[::1]']
+  if (config.nodeEnv === 'production' && localDatabaseHosts.includes(config.databaseHost.toLowerCase())) {
+    throw new Error('Configura DATABASE_URL o un DB_HOST remoto en producción; no se puede conectar a localhost.')
+  }
+
   const user = encodeURIComponent(config.databaseUser)
   const password = config.databasePassword
     ? `:${encodeURIComponent(config.databasePassword)}`
