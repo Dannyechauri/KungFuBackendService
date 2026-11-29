@@ -592,6 +592,69 @@ describe('auth and backwards-compatible database API', () => {
     expect(deleteLastAdmin.statusCode).toBe(409)
   })
 
+  it('never leaves the school without an administrator when two are deleted at once', async () => {
+    const cookie = await sessionCookie('admin@test.invalid')
+    const extra = await app.inject({
+      method: 'POST',
+      url: '/api/database/tables/administradores/rows',
+      headers: authHeaders(cookie),
+      payload: { nombre: 'Admin temporal', fecha_inicio: '2092-10-01', correo_electronico: 'admin3@test.invalid', password_hash: 'another-test-password' },
+    })
+    expect(extra.statusCode).toBe(200)
+    // Otra transacción borra al admin extra con la tabla bloqueada; mientras, llega
+    // el borrado del admin principal. Al confirmar, ese borrado debe ver que ya solo
+    // queda uno y negarse.
+    const other = await pool.connect()
+    try {
+      await other.query('BEGIN')
+      await other.query('LOCK TABLE administradores IN SHARE ROW EXCLUSIVE MODE')
+      await other.query('DELETE FROM administradores WHERE id_administrador = $1', [extra.json().id_administrador])
+      const pending = app.inject({ method: 'DELETE', url: `/api/database/tables/administradores/rows/${ids.admin}`, headers: authHeaders(cookie) })
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      await other.query('COMMIT')
+      expect((await pending).statusCode).toBe(409)
+    } finally {
+      other.release()
+    }
+    const remaining = await pool.query<{ n: number }>('SELECT count(*)::int AS n FROM administradores')
+    expect(remaining.rows[0]!.n).toBe(1)
+  })
+
+  it('closes the student sessions when the administrator changes their password', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/database/tables/alumnos/rows',
+      headers: authHeaders(adminCookie),
+      payload: { numero_matricula: 'TEST-PWD-RESET', fecha_ingreso: '2092-01-01', activo: true, nombre: 'Alumna reset', correo_electronico: 'reset@test.invalid', password_hash: 'clave-inicial-1', id_grado: ids.grade },
+    })
+    expect(created.statusCode).toBe(200)
+    const { cookie: studentCookie } = await login('reset@test.invalid', 'clave-inicial-1')
+    expect((await app.inject({ url: '/api/auth/me', headers: authHeaders(studentCookie) })).statusCode).toBe(200)
+    const reset = await app.inject({
+      method: 'PUT',
+      url: `/api/database/tables/alumnos/rows/${created.json().id_alumno}`,
+      headers: authHeaders(adminCookie),
+      payload: { password_hash: 'clave-nueva-22' },
+    })
+    expect(reset.statusCode).toBe(200)
+    expect((await app.inject({ url: '/api/auth/me', headers: authHeaders(studentCookie) })).statusCode).toBe(401)
+    expect((await app.inject({ url: '/api/auth/me', headers: authHeaders(adminCookie) })).statusCode).toBe(200)
+  })
+
+  it('answers 400, not 500, to impossible dates', async () => {
+    const cookie = await sessionCookie('admin@test.invalid')
+    const events = await app.inject({ url: '/api/calendar/events?from=2093-02-30T00:00&to=2093-03-05T00:00', headers: authHeaders(cookie) })
+    expect(events.statusCode).toBe(400)
+    const course = await app.inject({
+      method: 'POST',
+      url: '/api/database/tables/alumnos/rows',
+      headers: authHeaders(cookie),
+      payload: { numero_matricula: 'TEST-BAD-DATE', fecha_ingreso: '2093-02-30', activo: true, nombre: 'Fecha imposible', id_grado: ids.grade },
+    })
+    expect(course.statusCode).toBe(400)
+  })
+
   it('blocks student writes to generic tables and their access to admin data', async () => {
     const { cookie } = await login('student@test.invalid')
     const admins = await app.inject({ url: '/api/database/tables/administradores/rows', headers: authHeaders(cookie) })

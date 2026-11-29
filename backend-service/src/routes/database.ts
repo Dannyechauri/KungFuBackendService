@@ -4,6 +4,7 @@ import { z } from 'zod'
 
 import { hashPassword, isBcryptHash, isEmailAvailable } from '../auth/auth-service.js'
 import { currentUser, requireRole, Roles, type SessionUser } from '../domain/auth.js'
+import { inTransaction } from '../db/pool.js'
 import { ApiError } from '../errors.js'
 import {
   calendarActor,
@@ -433,15 +434,28 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
     [...values, ...ids],
   )
   if (!result.rows[0]) throw new ApiError(404, 'No se encontró el registro que se quería actualizar.')
-  return result.rows[0] ? withoutPasswordHash(result.rows[0]) : undefined
+  // Si el administrador cambia la contraseña de un alumno, se cierran sus sesiones abiertas.
+  if (tableName === 'alumnos' && data.password_hash !== undefined) {
+    await pool.query("DELETE FROM api_sessions WHERE role = 'USER' AND user_id::text = $1", [ids[0]])
+  }
+  return withoutPasswordHash(result.rows[0])
 }
 
 async function deleteRow(pool: Pool, tableName: string, id: string, user: SessionUser) {
   if (tableName === 'administradores') {
-    const result = await pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM administradores')
-    if (Number(result.rows[0]?.count ?? 0) <= 1) {
-      throw new ApiError(409, 'No se puede eliminar la única cuenta ADMIN.')
-    }
+    // Contar y borrar en la misma transacción con la tabla bloqueada: dos borrados
+    // a la vez no pueden dejar la escuela sin ningún administrador.
+    return inTransaction(pool, async (client) => {
+      await client.query('LOCK TABLE administradores IN SHARE ROW EXCLUSIVE MODE')
+      const result = await client.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM administradores')
+      if (Number(result.rows[0]?.count ?? 0) <= 1) {
+        throw new ApiError(409, 'No se puede eliminar la única cuenta ADMIN.')
+      }
+      const [adminId] = parsePrimaryKeyValues(id, 1)
+      const deleted = await client.query('DELETE FROM administradores WHERE id_administrador::text = $1', [adminId])
+      if (deleted.rowCount) await client.query("DELETE FROM api_sessions WHERE role = 'ADMIN' AND user_id::text = $1", [adminId])
+      return (deleted.rowCount ?? 0) > 0
+    })
   }
 
   if (tableName === 'salas') {

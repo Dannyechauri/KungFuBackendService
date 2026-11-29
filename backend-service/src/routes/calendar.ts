@@ -293,7 +293,7 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
     return updateRecurringRule(pool, parseId(request.params.id), input, calendarActor(user))
   })
 
-  app.post<{ Params: { id: string } }>('/recurring-rules/:id/cancel', async (request) => {
+  app.post<{ Params: { id: string } }>('/recurring-rules/:id/cancel', writeLimit, async (request) => {
     const user = requireUser(request)
     if (!mayManageSchedule(user.role)) throw new ApiError(403, 'Solo administradores e instructores pueden gestionar horarios habituales.')
     return cancelRecurringRule(pool, parseId(request.params.id), calendarActor(user))
