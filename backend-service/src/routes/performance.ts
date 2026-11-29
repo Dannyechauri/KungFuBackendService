@@ -7,7 +7,7 @@ import { getPerformanceRankings } from '../agenda/performance-ranking-service.js
 import { ApiError } from '../errors.js'
 import { requireUser, Roles } from '../domain/auth.js'
 
-type PerformanceRoutesOptions = { pool: Pool }
+type PerformanceRoutesOptions = { pool: Pool; schoolToday?: () => string }
 
 const identifier = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const recordInput = z.object({
@@ -22,7 +22,7 @@ const recordInput = z.object({
 const confirmationInput = z.object({ decision: z.enum(['CONFIRMED', 'REJECTED']) }).strict()
 const schoolDateFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit' })
 /** Fecha de hoy en la escuela (Madrid) como YYYY-MM-DD, comparable como texto con input.date. */
-function schoolToday() {
+export function schoolToday() {
   return schoolDateFormatter.format(new Date())
 }
 const readLimit = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } }
@@ -34,7 +34,7 @@ function parseId(value: string) {
   return parsed.data
 }
 
-export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = async (app, { pool }) => {
+export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = async (app, { pool, schoolToday: today = schoolToday }) => {
   app.get('/rankings', readLimit, async (request) => {
     const user = requireUser(request)
     return getPerformanceRankings(pool, user.studentId, user.role === Roles.ADMIN)
@@ -208,7 +208,12 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
     const parsed = recordInput.safeParse(request.body)
     if (!parsed.success) throw new ApiError(400, 'Revisa la fecha, la actividad física y selecciona al menos dos confirmantes.')
     const input = parsed.data
-    if (input.date > schoolToday()) throw new ApiError(400, 'No se puede registrar el desempeño de un día que aún no ha llegado.')
+    const todayDate = today()
+    if (input.date > todayDate) throw new ApiError(400, 'No se puede registrar el desempeño de un día que aún no ha llegado.')
+    // Solo el mes en curso: los meses anteriores ya cuentan para la clasificación.
+    if (input.date < `${todayDate.slice(0, 7)}-01`) {
+      throw new ApiError(400, 'Solo se puede registrar el desempeño de días del mes en curso.')
+    }
     const confirmerIds = [...new Set(input.confirmerIds)]
     const formIds = [...new Set(input.formIds)]
     if (confirmerIds.length < 2 || confirmerIds.includes(user.studentId)) {
@@ -237,6 +242,7 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
       formIds,
       confirmerIds,
     })
+    if (!created) throw new ApiError(409, 'El desempeño de ese día ya está resuelto y no se puede cambiar.')
     return reply.code(201).send(created)
   })
 

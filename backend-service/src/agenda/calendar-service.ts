@@ -244,7 +244,18 @@ async function enrollSeriesMembers(client: PoolClient, ruleId: number, eventId: 
   `, [eventId, ruleId, date, limit])
 }
 
-async function materializeRules(client: PoolClient, fromDate: string, toDateExclusive: string) {
+/**
+ * Genera las sesiones que faltan de los horarios habituales en el rango. Si una
+ * fecha choca con otra actividad de la sala, esa sesión no se crea: así un choque
+ * no bloquea el calendario de toda la semana. Solo los horarios de strictRuleIds
+ * (los que se están creando o editando) devuelven el 409 a quien los guarda.
+ */
+async function materializeRules(
+  client: PoolClient,
+  fromDate: string,
+  toDateExclusive: string,
+  strictRuleIds: ReadonlySet<number> = new Set(),
+) {
   await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
   const rules = await client.query<RecurrenceRow>(`
     SELECT id_horario_recurrente, id_curso, id_instructor, id_sala, dia_semana,
@@ -274,7 +285,12 @@ async function materializeRules(client: PoolClient, fromDate: string, toDateExcl
           const start = `${date} ${normalizeTime(rule.hora_inicio)}`
           const end = `${date} ${normalizeTime(rule.hora_fin)}`
           const roomId = rule.id_sala === null ? null : Number(rule.id_sala)
-          await assertAvailable(client, roomId, start, end)
+          if (strictRuleIds.has(Number(rule.id_horario_recurrente))) {
+            await assertAvailable(client, roomId, start, end)
+          } else if (await conflictingEvent(client, roomId, start, end)) {
+            date = addDays(date, 1)
+            continue
+          }
           const limit = rule.limite_participantes === null ? null : Number(rule.limite_participantes)
           const created = await client.query<{ id_curso_agendado: number }>(`
             INSERT INTO cursos_agendados
@@ -885,7 +901,8 @@ export async function createRecurringRules(pool: Pool, input: RecurrenceInput, c
     const initialEnd = input.endsOn && daysBetween(input.startsOn, input.endsOn) < materializationDays
       ? addDays(input.endsOn, 1)
       : addDays(input.startsOn, materializationDays + 1)
-    const inserted = await materializeRules(client, input.startsOn, initialEnd)
+    const inserted = await materializeRules(client, input.startsOn, initialEnd,
+      new Set(created.map((rule) => Number(rule!.id_horario_recurrente))))
     return { rules: created, occurrencesCreated: inserted }
   })
 }
@@ -993,7 +1010,7 @@ export async function updateRecurringRule(pool: Pool, id: number, input: Recurre
     const endDate = endsOn && daysBetween(startsOn, endsOn) < materializationDays
       ? addDays(endsOn, 1)
       : addDays(startsOn, materializationDays + 1)
-    const occurrencesCreated = await materializeRules(client, startsOn, endDate)
+    const occurrencesCreated = await materializeRules(client, startsOn, endDate, new Set([id]))
     return { id_horario_recurrente: id, occurrencesCreated }
   })
 }

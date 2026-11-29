@@ -27,9 +27,15 @@ export async function createPerformanceRecord(pool: Pool, input: NewPerformanceR
         rechazado_en = NULL,
         resuelto_por_administrador = FALSE,
         creado_en = CURRENT_TIMESTAMP
+      -- Un registro ya aprobado o rechazado no se reescribe: se conserva la decisión.
+      WHERE desempenos_diarios.aprobado_en IS NULL AND desempenos_diarios.rechazado_en IS NULL
       RETURNING id_desempeno::text
     `, [input.studentId, input.date, input.physicalWork, input.cardioWork, input.stretching, input.attendedClass])
-    const recordId = record.rows[0]!.id_desempeno
+    const recordId = record.rows[0]?.id_desempeno
+    if (!recordId) {
+      await client.query('ROLLBACK')
+      return null
+    }
 
     await client.query('DELETE FROM desempeno_formas WHERE id_desempeno = $1', [recordId])
     await client.query('DELETE FROM desempeno_confirmaciones WHERE id_desempeno = $1', [recordId])

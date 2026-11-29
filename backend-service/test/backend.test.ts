@@ -8,6 +8,7 @@ import pg from 'pg'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { createPool } from '../src/db/pool.js'
+import { schoolToday } from '../src/routes/performance.js'
 import { migrateDatabase } from '../src/db/migrate.js'
 
 const { Client } = pg
@@ -120,6 +121,8 @@ async function seedAccountsAndCourses() {
 }
 
 let latestAdminCookie: string | undefined
+// Fecha de la escuela que ve el backend; las pruebas de desempeño la fijan en el mes de sus datos.
+let testSchoolToday: string | undefined
 let loginCounter = 0
 const sessionCookies = new Map<string, string>()
 
@@ -167,7 +170,7 @@ beforeAll(async () => {
   pool = createPool(databaseUrl.toString())
   await migrateDatabase(pool)
   ids = await seedAccountsAndCourses()
-  app = await createApp({ pool, runMigrations: false })
+  app = await createApp({ pool, runMigrations: false, schoolToday: () => testSchoolToday ?? schoolToday() })
   await app.ready()
 }, 30_000)
 
@@ -874,6 +877,9 @@ describe('auth and backwards-compatible database API', () => {
 })
 
 describe('daily performance API', () => {
+  beforeAll(() => { testSchoolToday = '2001-02-28' })
+  afterAll(() => { testSchoolToday = undefined })
+
   it('creates a daily record, requires the selected witnesses, and enforces private history', async () => {
     const form = await pool.query<{ id_forma: number }>(`
       INSERT INTO formas (id_estilo, nombre) VALUES ($1, 'Forma desempeño test') RETURNING id_forma
@@ -1206,7 +1212,9 @@ describe('administrative performance resolution', () => {
   let studentCookie: string | undefined
   let instructorCookie: string | undefined
   let secondInstructorCookie: string | undefined
+  afterAll(() => { testSchoolToday = undefined })
   beforeAll(async () => {
+    testSchoolToday = '2001-03-20'
     studentCookie = (await login('student@test.invalid')).cookie
     instructorCookie = (await login('instructor@test.invalid')).cookie
     secondInstructorCookie = (await login('instructor2@test.invalid')).cookie
@@ -1247,13 +1255,30 @@ describe('administrative performance resolution', () => {
       expect(inbox.json()).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: recordId })]))
       expect((await app.inject({ method: 'POST', url, headers: authHeaders(cookie), payload: { decision: 'CONFIRMED' } })).statusCode).toBe(404)
     }
+    // Un registro resuelto no se puede reescribir enviando otro para el mismo día.
     const replacement = await app.inject({ method: 'POST', url: '/api/performance/records', headers: authHeaders(studentCookie), payload })
-    expect(replacement.json()).toEqual({ id: recordId })
-    const resetRecords = await app.inject({ url: '/api/performance/records', headers: authHeaders(studentCookie) })
-    expect(resetRecords.json()).toEqual(expect.arrayContaining([expect.objectContaining({
-      id: recordId, resolvedByAdmin: false, approvedAt: null, rejectedAt: null,
-      confirmations: expect.arrayContaining([expect.objectContaining({ status: 'PENDING' })]),
+    expect(replacement.statusCode).toBe(409)
+    const keptRecords = await app.inject({ url: '/api/performance/records', headers: authHeaders(studentCookie) })
+    expect(keptRecords.json()).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: recordId, resolvedByAdmin: true,
+      approvedAt: decision === 'CONFIRMED' ? expect.any(String) : null,
+      rejectedAt: decision === 'REJECTED' ? expect.any(String) : null,
     })]))
+  })
+
+  it('only accepts days of the current month', async () => {
+    const payload = {
+      date: '2001-02-28',
+      physicalWork: true, cardioWork: false, stretching: false, attendedClass: false,
+      formIds: [], confirmerIds: [ids.instructorStudent, ids.secondInstructorStudent],
+    }
+    const lastMonth = await app.inject({ method: 'POST', url: '/api/performance/records', headers: authHeaders(studentCookie), payload })
+    expect(lastMonth.statusCode).toBe(400)
+    expect(lastMonth.json().message ?? lastMonth.body).toContain('mes en curso')
+    const firstOfMonth = await app.inject({
+      method: 'POST', url: '/api/performance/records', headers: authHeaders(studentCookie), payload: { ...payload, date: '2001-03-03' },
+    })
+    expect(firstOfMonth.statusCode).toBe(201)
   })
 })
 
@@ -1855,6 +1880,45 @@ describe('agenda API', () => {
       headers: authHeaders(studentCookie),
     })
     expect(seriesNotices.json()).toHaveLength(cancelled.json().occurrencesCancelled)
+  })
+
+  it('skips a habitual session that clashes with another activity instead of blocking the week', async () => {
+    const cookie = await sessionCookie('admin@test.invalid')
+    // Actividad suelta creada antes que el horario, más allá de los 90 días que el horario genera al crearse.
+    const manual = await app.inject({
+      method: 'POST',
+      url: '/api/calendar/events',
+      headers: authHeaders(cookie),
+      payload: {
+        courseId: ids.specialCourse, instructorId: ids.instructor, roomId: ids.primaryRoom,
+        startAt: '2096-06-04T07:00', endAt: '2096-06-04T08:00',
+      },
+    })
+    expect(manual.statusCode).toBe(201)
+    const rule = await app.inject({
+      method: 'POST',
+      url: '/api/calendar/recurring-rules',
+      headers: authHeaders(cookie),
+      payload: {
+        courseId: ids.habitualCourse, instructorId: ids.instructor, roomId: ids.primaryRoom,
+        weekdays: [1, 3], startTime: '07:00', endTime: '08:00', startsOn: '2096-01-01', endsOn: '2096-12-31',
+      },
+    })
+    expect(rule.statusCode).toBe(201)
+    const ruleIds = rule.json().rules.map((r: { id_horario_recurrente: number }) => Number(r.id_horario_recurrente))
+    try {
+      const week = await app.inject({ url: '/api/calendar/events?from=2096-06-01T00:00&to=2096-06-10T23:59', headers: authHeaders(cookie) })
+      expect(week.statusCode).toBe(200)
+      const habitual = week.json().filter((event: { id_horario_recurrente: number | null }) =>
+        ruleIds.includes(Number(event.id_horario_recurrente)))
+      // 2096-06-04 (lunes) está ocupado; el miércoles 6 y el lunes 11 quedan fuera o se generan.
+      expect(habitual.map((event: { fecha_hora: string }) => event.fecha_hora.slice(0, 10))).toEqual(['2096-06-06'])
+      expect(week.json()).toEqual(expect.arrayContaining([expect.objectContaining({ fecha_hora: '2096-06-04T07:00:00' })]))
+    } finally {
+      for (const id of ruleIds) {
+        await app.inject({ method: 'POST', url: `/api/calendar/recurring-rules/${id}/cancel`, headers: authHeaders(cookie) })
+      }
+    }
   })
 
   it('does not generate habitual sessions beyond one year when the calendar is browsed', async () => {

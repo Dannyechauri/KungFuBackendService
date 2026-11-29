@@ -17,14 +17,15 @@ import { calendarRoutes } from './routes/calendar.js'
 import { meRoutes } from './routes/me.js'
 import { performanceRoutes } from './routes/performance.js'
 
-type AppOptions = { pool: Pool; runMigrations?: boolean; logger?: boolean }
+// schoolToday permite fijar la fecha de la escuela en las pruebas.
+type AppOptions = { pool: Pool; runMigrations?: boolean; logger?: boolean; schoolToday?: () => string }
 
 function trustProxySetting(): boolean | string | string[] {
   if (config.nodeEnv !== 'production') return true
   return config.trustedProxies ?? false
 }
 
-export async function createApp({ pool, runMigrations = config.nodeEnv !== 'production', logger = false }: AppOptions): Promise<FastifyInstance> {
+export async function createApp({ pool, runMigrations = config.nodeEnv !== 'production', logger = false, schoolToday }: AppOptions): Promise<FastifyInstance> {
   if (runMigrations) await migrateDatabase(pool)
   await pool.query('DELETE FROM api_sessions WHERE expires_at <= NOW()')
 
@@ -126,7 +127,7 @@ export async function createApp({ pool, runMigrations = config.nodeEnv !== 'prod
   await app.register(databaseRoutes, { prefix: '/api/database', pool })
   await app.register(calendarRoutes, { prefix: '/api/calendar', pool })
   await app.register(meRoutes, { prefix: '/api/me', pool })
-  await app.register(performanceRoutes, { prefix: '/api/performance', pool })
+  await app.register(performanceRoutes, { prefix: '/api/performance', pool, ...(schoolToday ? { schoolToday } : {}) })
 
   return app
 }
