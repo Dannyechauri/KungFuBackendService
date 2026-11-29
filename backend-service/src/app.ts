@@ -6,6 +6,7 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import type { Pool } from 'pg'
 
 import { hashSessionToken, resolveSessionUser } from './auth/auth-service.js'
+import { clientIp } from './client-ip.js'
 import { config, getSessionKey } from './config.js'
 import { ApiError } from './errors.js'
 import { migrateDatabase } from './db/migrate.js'
@@ -36,7 +37,7 @@ export async function createApp({ pool, runMigrations = config.nodeEnv !== 'prod
   await app.register(rateLimit, {
     max: 300,
     timeWindow: '1 minute',
-    keyGenerator: (request) => request.ip ?? 'unknown',
+    keyGenerator: (request) => clientIp(request),
   })
 
   await app.register(cors, {

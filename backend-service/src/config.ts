@@ -28,6 +28,15 @@ function parseTrustedProxies(value: string | undefined): string[] | undefined {
   return proxies?.length ? proxies : undefined
 }
 
+function parseClientIpHeader(value: string | undefined) {
+  const header = value?.trim().toLowerCase()
+  if (header) return header
+  // Railway pone la IP real del visitante en X-Real-IP en su proxy de entrada.
+  // Sin esto, todas las peticiones llegan con la IP interna del servicio web y
+  // los límites de intentos se comparten entre toda la escuela.
+  return process.env.RAILWAY_ENVIRONMENT ? 'x-real-ip' : undefined
+}
+
 export const config = {
   host: process.env.HOST ?? '0.0.0.0',
   port: positiveInteger(process.env.PORT, 8080),
@@ -42,6 +51,9 @@ export const config = {
   secureCookies: process.env.COOKIE_SECURE === 'true' || process.env.NODE_ENV === 'production',
   sessionKeyHex: process.env.SESSION_KEY,
   trustedProxies: parseTrustedProxies(process.env.TRUSTED_PROXIES),
+  clientIpHeader: parseClientIpHeader(process.env.CLIENT_IP_HEADER),
+  // Hasta cuántos días vista genera sesiones de horarios habituales una consulta del calendario.
+  calendarHorizonDays: 366,
 }
 
 export function createDatabaseUrl() {

@@ -41,6 +41,21 @@ const instructorReadableTables = new Set([
   ...instructorVisibleTables,
   'grado_forma', 'grados', 'instructores', 'salas',
 ])
+// Datos personales de los alumnos que solo ve el administrador.
+const instructorHiddenColumns: Record<string, ReadonlySet<string>> = {
+  alumnos: new Set(['correo_electronico', 'fecha_nacimiento']),
+}
+
+function hiddenColumnsFor(user: SessionUser | null, tableName: string): ReadonlySet<string> {
+  if (user?.role === Roles.INSTRUCTOR) return instructorHiddenColumns[tableName] ?? new Set()
+  return new Set()
+}
+
+function withoutColumns(row: Row, hidden: ReadonlySet<string>): Row {
+  if (!hidden.size) return row
+  return Object.fromEntries(Object.entries(row).filter(([column]) => !hidden.has(column)))
+}
+
 const progressInput = z.object({ percent: z.number().int().min(0).max(100) }).strict()
 const studentCommentInput = z.object({ comment: z.string().trim().min(1).max(4000) }).strict()
 
@@ -479,8 +494,12 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
   })
 
   app.get<{ Params: { studentId: string } }>('/students/:studentId/comments', readLimit, async (request) => {
-    requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
+    const user = requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
     const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
+    // Un instructor también es alumno: no puede leer lo que el equipo escribe sobre él.
+    if (user.role === Roles.INSTRUCTOR && Number(studentId) === user.studentId) {
+      throw new ApiError(403, 'No puede consultar los comentarios sobre su propia ficha.')
+    }
     const student = await pool.query('SELECT 1 FROM alumnos WHERE id_alumno = $1', [studentId])
     if (!student.rows[0]) throw new ApiError(404, 'No se encontró el alumno.')
     const result = await pool.query<{
@@ -621,8 +640,10 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
 
   app.get<{ Params: { tableName: string } }>('/tables/:tableName/columns', readLimit, async (request) => {
     const { tableName } = request.params
-    assertCanRead(currentUser(request), tableName)
-    return tableColumns(pool, tableName)
+    const user = currentUser(request)
+    assertCanRead(user, tableName)
+    const hidden = hiddenColumnsFor(user, tableName)
+    return (await tableColumns(pool, tableName)).filter((column) => !hidden.has(column.name))
   })
 
   app.get<{ Params: { tableName: string }; Querystring: { limit?: string } }>(
@@ -630,7 +651,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     readLimit,
     async (request) => {
       const { tableName } = request.params
-      assertCanRead(currentUser(request), tableName)
+      const user = currentUser(request)
+      assertCanRead(user, tableName)
       await ensureTableExists(pool, tableName)
       if (tableName === 'cursos_agendados') await materializeUpcomingOccurrences(pool)
       const limitValue = Number(request.query.limit ?? 100)
@@ -638,7 +660,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       const keys = await primaryKeyColumns(pool, tableName)
       const order = keys.length ? ` ORDER BY ${keys.map(quoteIdentifier).join(', ')} DESC` : ''
       const result = await pool.query<Row>(`SELECT * FROM ${quoteIdentifier(tableName)}${order} LIMIT $1`, [limit])
-      return result.rows.map(withoutPasswordHash)
+      const hidden = hiddenColumnsFor(user, tableName)
+      return result.rows.map((row) => withoutColumns(withoutPasswordHash(row), hidden))
     },
   )
 

@@ -153,6 +153,9 @@ function authHeaders(cookie: string | undefined) {
 }
 
 beforeAll(async () => {
+  // Las pruebas de agenda usan fechas de los años 2090 para no chocar entre sí;
+  // la prueba del horizonte del calendario lo vuelve a fijar en un año.
+  config.calendarHorizonDays = 100 * 366
   adminUrl = makeAdminUrl()
   await withAdminClient(async (client) => {
     await client.query(`CREATE DATABASE ${quoteDatabaseName(testDatabaseName)}`)
@@ -375,6 +378,13 @@ describe('auth and backwards-compatible database API', () => {
       headers: authHeaders(studentCookie),
     })).statusCode).toBe(403)
     expect((await app.inject({ url: `/api/database/students/${ids.student}/comments` })).statusCode).toBe(401)
+    const ownComments = await app.inject({
+      url: `/api/database/students/${ids.instructorStudent}/comments`, headers: authHeaders(instructorCookie),
+    })
+    expect(ownComments.statusCode).toBe(403)
+    expect((await app.inject({
+      url: `/api/database/students/${ids.instructorStudent}/comments`, headers: authHeaders(adminCookie),
+    })).statusCode).toBe(200)
   })
 
   it('limits repeated login attempts per IP and account', async () => {
@@ -395,6 +405,30 @@ describe('auth and backwards-compatible database API', () => {
       payload: { email: 'limited@test.invalid', password: 'wrong-password' },
     })
     expect(limited.statusCode).toBe(429)
+  })
+
+  it('keeps login limits per visitor when every request arrives from the same proxy', async () => {
+    const previous = config.clientIpHeader
+    config.clientIpHeader = 'x-real-ip'
+    try {
+      const attempt = (visitor: string) => app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        remoteAddress: '10.213.187.175',
+        headers: { 'x-real-ip': visitor },
+        payload: { email: 'proxied@test.invalid', password: 'wrong-password' },
+      })
+      for (let i = 0; i < 10; i += 1) expect((await attempt('203.0.113.50')).statusCode).toBe(401)
+      expect((await attempt('203.0.113.50')).statusCode).toBe(429)
+      expect((await attempt('203.0.113.51')).statusCode).toBe(401)
+    } finally {
+      config.clientIpHeader = previous
+    }
+  })
+
+  it('accepts a password typed with surrounding spaces, as it was stored trimmed', async () => {
+    const { response } = await login('student@test.invalid', '  test-password-123 ')
+    expect(response.statusCode).toBe(200)
   })
 
   it('limits unauthenticated access and retains table metadata/CRUD for admins', async () => {
@@ -588,6 +622,16 @@ describe('auth and backwards-compatible database API', () => {
     })
     expect(students.statusCode).toBe(200)
     expect(students.json()[0]).not.toHaveProperty('password_hash')
+    expect(students.json()[0]).toHaveProperty('nombre')
+    expect(students.json()[0]).not.toHaveProperty('correo_electronico')
+    expect(students.json()[0]).not.toHaveProperty('fecha_nacimiento')
+    const studentColumns = await app.inject({ url: '/api/database/tables/alumnos/columns', headers: authHeaders(cookie) })
+    expect(studentColumns.json().map((column: { name: string }) => column.name)).not.toEqual(
+      expect.arrayContaining(['correo_electronico']),
+    )
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const adminStudents = await app.inject({ url: '/api/database/tables/alumnos/rows?limit=1', headers: authHeaders(adminCookie) })
+    expect(adminStudents.json()[0]).toHaveProperty('correo_electronico')
     expect((await app.inject({ url: '/api/database/tables/administradores/rows', headers: authHeaders(cookie) })).statusCode).toBe(403)
     expect((await app.inject({ url: '/api/database/tables/alumno_forma_progreso/rows', headers: authHeaders(cookie) })).statusCode).toBe(403)
     expect((await app.inject({ method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie), payload: {} })).statusCode).toBe(403)
@@ -1811,6 +1855,47 @@ describe('agenda API', () => {
       headers: authHeaders(studentCookie),
     })
     expect(seriesNotices.json()).toHaveLength(cancelled.json().occurrencesCancelled)
+  })
+
+  it('does not generate habitual sessions beyond one year when the calendar is browsed', async () => {
+    const previousHorizon = config.calendarHorizonDays
+    config.calendarHorizonDays = 366
+    const cookie = await sessionCookie('admin@test.invalid')
+    const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10)
+    const rule = await app.inject({
+      method: 'POST',
+      url: '/api/calendar/recurring-rules',
+      headers: authHeaders(cookie),
+      payload: {
+        courseId: ids.habitualCourse,
+        instructorId: ids.instructor,
+        roomId: ids.secondRoom,
+        weekdays: [1, 2, 3, 4, 5, 6, 7],
+        startTime: '05:00',
+        endTime: '05:30',
+        startsOn: day(1),
+      },
+    })
+    expect(rule.statusCode).toBe(201)
+    const ruleIds = rule.json().rules.map((r: { id_horario_recurrente: number }) => Number(r.id_horario_recurrente))
+    const countIn = async (from: string, to: string) => (await pool.query<{ n: number }>(`
+      SELECT count(*)::int AS n FROM cursos_agendados
+      WHERE id_horario_recurrente = ANY($1::bigint[]) AND fecha_recurrencia BETWEEN $2::date AND $3::date
+    `, [ruleIds, from, to])).rows[0]!.n
+    try {
+      const near = await app.inject({ url: `/api/calendar/events?from=${day(120)}T00:00&to=${day(150)}T23:59`, headers: authHeaders(cookie) })
+      expect(near.statusCode).toBe(200)
+      expect(await countIn(day(120), day(150))).toBeGreaterThan(20)
+
+      const far = await app.inject({ url: `/api/calendar/events?from=${day(800)}T00:00&to=${day(830)}T23:59`, headers: authHeaders(cookie) })
+      expect(far.statusCode).toBe(200)
+      expect(await countIn(day(800), day(830))).toBe(0)
+    } finally {
+      for (const id of ruleIds) {
+        await app.inject({ method: 'POST', url: `/api/calendar/recurring-rules/${id}/cancel`, headers: authHeaders(cookie) })
+      }
+      config.calendarHorizonDays = previousHorizon
+    }
   })
 
   it('rejects student writes and invalid event intervals', async () => {

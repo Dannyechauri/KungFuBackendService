@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify'
 
 import { authenticate, hashSessionToken, newSessionToken } from '../auth/auth-service.js'
+import { clientIp } from '../client-ip.js'
 import { requireUser } from '../domain/auth.js'
 
 type AuthRoutesOptions = { pool: import('pg').Pool }
@@ -18,7 +19,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, { p
           keyGenerator: (request) => {
             const body = request.body as { email?: unknown } | undefined
             const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '<missing-email>'
-            return `${request.ip}:${email}`
+            return `${clientIp(request)}:${email}`
           },
         },
       },

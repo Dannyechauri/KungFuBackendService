@@ -1,9 +1,8 @@
 import type { FastifyPluginAsync } from 'fastify'
 import type { Pool } from 'pg'
-import bcrypt from 'bcryptjs'
 import { z } from 'zod'
 
-import { hashPassword, MIN_PASSWORD_LENGTH } from '../auth/auth-service.js'
+import { hashPassword, MIN_PASSWORD_LENGTH, passwordMatches } from '../auth/auth-service.js'
 import { requireUser } from '../domain/auth.js'
 import { ApiError } from '../errors.js'
 
@@ -50,7 +49,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       )
       const currentHash = account.rows[0]?.password_hash
       if (!currentHash) throw new ApiError(404, 'No se encontró la cuenta.')
-      if (!await bcrypt.compare(parsed.data.currentPassword, currentHash)) {
+      if (!await passwordMatches(parsed.data.currentPassword, currentHash)) {
         // 403 y no 401: la sesión es válida, lo incorrecto es la contraseña actual.
         throw new ApiError(403, 'La contraseña actual no es correcta.')
       }

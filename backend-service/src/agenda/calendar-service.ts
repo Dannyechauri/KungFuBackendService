@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg'
 
+import { config } from '../config.js'
 import { inTransaction } from '../db/pool.js'
 import { ApiError } from '../errors.js'
 
@@ -509,8 +510,19 @@ export async function updateCalendarCourse(pool: Pool, id: number, input: Course
   return result.rows[0]
 }
 
+// Al consultar el calendario (cualquier usuario puede hacerlo) solo se generan
+// sesiones hasta un año vista, para que pedir rangos muy lejanos no llene la
+// tabla de filas. Crear o editar horarios sí materializa sus propias fechas.
 export async function ensureCalendarOccurrences(pool: Pool, fromDate: string, toDateExclusive: string) {
-  return inTransaction(pool, async (client) => materializeRules(client, fromDate, toDateExclusive))
+  return inTransaction(pool, async (client) => {
+    const horizon = await client.query<{ limit_date: string }>(`
+      SELECT to_char((NOW() AT TIME ZONE 'Europe/Madrid')::date + $1::int, 'YYYY-MM-DD') AS limit_date
+    `, [config.calendarHorizonDays + 1])
+    const limitDate = horizon.rows[0]!.limit_date
+    const cappedTo = toDateExclusive < limitDate ? toDateExclusive : limitDate
+    if (fromDate >= cappedTo) return 0
+    return materializeRules(client, fromDate, cappedTo)
+  })
 }
 
 export async function materializeUpcomingOccurrences(pool: Pool, days = materializationDays) {

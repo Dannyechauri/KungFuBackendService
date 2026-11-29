@@ -80,7 +80,7 @@ export async function authenticate(pool: Pool, emailInput: unknown, passwordInpu
 
   for (const candidate of candidates) {
     if (!candidate.password_hash) continue
-    if (await bcrypt.compare(passwordInput, candidate.password_hash)) {
+    if (await passwordMatches(passwordInput, candidate.password_hash)) {
       matches.push(candidate)
     }
   }
@@ -117,6 +117,17 @@ export function newSessionToken() {
 
 export function hashSessionToken(token: string) {
   return createHash('sha256').update(token).digest('hex')
+}
+
+/**
+ * Las contraseñas se guardan sin espacios al principio ni al final, así que se
+ * comparan igual. Se prueba también el valor tal cual por si algún hash antiguo
+ * se generó sin recortar.
+ */
+export async function passwordMatches(input: string, hash: string) {
+  const trimmed = input.trim()
+  if (trimmed && await bcrypt.compare(trimmed, hash)) return true
+  return trimmed !== input && bcrypt.compare(input, hash)
 }
 
 export async function hashPassword(value: unknown) {

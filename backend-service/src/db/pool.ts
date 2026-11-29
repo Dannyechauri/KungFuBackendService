@@ -10,7 +10,7 @@ types.setTypeParser(1114, (value) => value.replace(' ', 'T'))
 types.setTypeParser(1082, (value) => value)
 
 export function createPool(databaseUrl = createDatabaseUrl()): Pool {
-  return new PgPool({
+  const pool = new PgPool({
     connectionString: databaseUrl,
     max: 10,
     connectionTimeoutMillis: 8_000,
@@ -21,6 +21,13 @@ export function createPool(databaseUrl = createDatabaseUrl()): Pool {
     // hours silently.
     options: '-c timezone=Europe/Madrid',
   })
+  // Una conexión inactiva que se corta (reinicio de Postgres, red) emite 'error'
+  // en el pool. Sin este manejador Node trata el evento como no capturado y
+  // tumba el proceso; el pool ya descarta esa conexión y abre otra al pedirla.
+  pool.on('error', (error) => {
+    console.error('[db] Error en una conexión inactiva de PostgreSQL:', error.message)
+  })
+  return pool
 }
 
 export async function inTransaction<T>(pool: Pool, callback: (client: PoolClient) => Promise<T>): Promise<T> {
