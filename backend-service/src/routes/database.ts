@@ -97,21 +97,20 @@ async function primaryKeyColumns(pool: Pool, tableName: string) {
 async function tableColumns(pool: Pool, tableName: string): Promise<TableColumnInfo[]> {
   await ensureTableExists(pool, tableName)
   const keys = new Set(await primaryKeyColumns(pool, tableName))
+  // pg_constraint empareja cada columna con la suya por posición; information_schema
+  // cruzaría las columnas de una clave compuesta. Las claves de una sola columna van
+  // al final para prevalecer cuando una columna participa en varias.
   const foreignKeys = await pool.query<{ column_name: string; table_name: string; referenced_column: string }>(`
-    SELECT kcu.column_name, ccu.table_name, ccu.column_name AS referenced_column
-    FROM information_schema.table_constraints tc
-    JOIN information_schema.key_column_usage kcu
-      ON tc.constraint_catalog = kcu.constraint_catalog
-      AND tc.constraint_schema = kcu.constraint_schema
-      AND tc.constraint_name = kcu.constraint_name
-    JOIN information_schema.constraint_column_usage ccu
-      ON tc.constraint_catalog = ccu.constraint_catalog
-      AND tc.constraint_schema = ccu.constraint_schema
-      AND tc.constraint_name = ccu.constraint_name
-    WHERE tc.table_schema = 'public'
-      AND tc.table_name = $1
-      AND tc.constraint_type = 'FOREIGN KEY'
-    ORDER BY kcu.ordinal_position
+    SELECT att.attname AS column_name, refcl.relname AS table_name, refatt.attname AS referenced_column
+    FROM pg_constraint con
+    JOIN pg_class cl ON cl.oid = con.conrelid
+    JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+    CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS key(attnum, refattnum)
+    JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = key.attnum
+    JOIN pg_class refcl ON refcl.oid = con.confrelid
+    JOIN pg_attribute refatt ON refatt.attrelid = con.confrelid AND refatt.attnum = key.refattnum
+    WHERE con.contype = 'f' AND ns.nspname = 'public' AND cl.relname = $1
+    ORDER BY cardinality(con.conkey) DESC, con.oid
   `, [tableName])
   const foreignKeysByColumn = new Map(foreignKeys.rows.map((key) => [key.column_name, {
     tableName: key.table_name,
@@ -142,7 +141,7 @@ async function tableColumns(pool: Pool, tableName: string): Promise<TableColumnI
 
   if (tableName === 'instructores') return columns.sort((left) => left.name === 'nombre' ? -1 : 1)
   if (tableName === 'alumnos') {
-    const preferred = ['nombre', 'fecha_nacimiento', 'id_grado', 'correo_electronico']
+    const preferred = ['nombre', 'fecha_nacimiento', 'id_estilo_principal', 'id_grado', 'correo_electronico']
     return columns.sort((left, right) => {
       const leftIndex = preferred.indexOf(left.name)
       const rightIndex = preferred.indexOf(right.name)
@@ -242,6 +241,34 @@ function assertOwnAttendance(user: SessionUser, row: Row) {
 
 const accountTables = new Set(['administradores', 'alumnos'])
 
+function isBlank(value: unknown) {
+  return value === undefined || value === null || String(value).trim() === ''
+}
+
+// La especialidad del instructor es un estilo y no puede quedar vacía al guardarla desde Datos.
+function assertInstructorSpecialty(payload: Row, required: boolean) {
+  if ((required || payload.id_estilo_especialidad !== undefined) && isBlank(payload.id_estilo_especialidad)) {
+    throw new ApiError(400, 'Elige el estilo de especialidad del instructor.')
+  }
+}
+
+// El grado de un alumno solo puede ser de su estilo principal, y requiere tener uno.
+async function assertStudentGradeMatchesStyle(pool: Pool, payload: Row, studentId?: string) {
+  if (payload.id_grado === undefined && payload.id_estilo_principal === undefined) return
+  const current = studentId === undefined ? undefined : (await pool.query<Row>(
+    'SELECT id_grado, id_estilo_principal FROM alumnos WHERE id_alumno::text = $1',
+    [studentId],
+  )).rows[0]
+  const gradeId = payload.id_grado !== undefined ? payload.id_grado : current?.id_grado
+  const styleId = payload.id_estilo_principal !== undefined ? payload.id_estilo_principal : current?.id_estilo_principal
+  if (isBlank(gradeId)) return
+  if (isBlank(styleId)) throw new ApiError(400, 'Asigna primero un estilo al alumno para poder asignarle un grado.')
+  const grade = await pool.query<{ id_estilo: string }>('SELECT id_estilo::text FROM grados WHERE id_grado::text = $1', [String(gradeId)])
+  if (grade.rows[0] && grade.rows[0].id_estilo !== String(styleId)) {
+    throw new ApiError(400, 'El grado debe pertenecer al estilo principal del alumno.')
+  }
+}
+
 async function assertUniqueEmail(pool: Pool, tableName: string, payload: Row) {
   if (!accountTables.has(tableName)) return
   const email = typeof payload.correo_electronico === 'string' ? payload.correo_electronico.trim().toLowerCase() : ''
@@ -251,6 +278,8 @@ async function assertUniqueEmail(pool: Pool, tableName: string, payload: Row) {
 }
 
 async function insertRow(pool: Pool, tableName: string, payload: Row, user: SessionUser) {
+  if (tableName === 'instructores') assertInstructorSpecialty(payload, true)
+  if (tableName === 'alumnos') await assertStudentGradeMatchesStyle(pool, payload)
   if (tableName === 'administradores') {
     if (typeof payload.password_hash !== 'string' || !payload.password_hash.trim()) {
       throw new ApiError(400, 'Indica una contraseña para la cuenta ADMIN.')
@@ -341,6 +370,8 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
 }
 
 async function updateRow(pool: Pool, tableName: string, id: string, payload: Row, user: SessionUser) {
+  if (tableName === 'instructores') assertInstructorSpecialty(payload, false)
+  if (tableName === 'alumnos') await assertStudentGradeMatchesStyle(pool, payload, id)
   if (tableName === 'salas') {
     const columns = await tableColumns(pool, tableName)
     const data = await preparePayload(tableName, payload, columns)

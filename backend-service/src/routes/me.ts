@@ -140,19 +140,27 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       fecha_ingreso: string
       activo: boolean
       es_instructor: boolean
-      id_grado: string
-      grado_nombre: string
-      color_cinturon: string
-      orden_grado: number
-      formas_requeridas: number
+      id_grado: string | null
+      grado_nombre: string | null
+      color_cinturon: string | null
+      orden_grado: number | null
+      formas_requeridas: number | null
+      id_estilo_principal: string | null
+      estilo_principal: string | null
+      id_estilo_grado: string | null
+      estilo_grado: string | null
     }>(`
       SELECT a.id_alumno::text, a.nombre, a.numero_matricula, a.correo_electronico,
              to_char(a.fecha_nacimiento, 'YYYY-MM-DD') AS fecha_nacimiento,
              to_char(a.fecha_ingreso, 'YYYY-MM-DD') AS fecha_ingreso,
              a.activo, a.es_instructor,
-             g.id_grado::text, g.nombre AS grado_nombre, g.color_cinturon, g.orden_grado, g.formas_requeridas
+             g.id_grado::text, g.nombre AS grado_nombre, g.color_cinturon, g.orden_grado, g.formas_requeridas,
+             sp.id_estilo::text AS id_estilo_principal, sp.nombre AS estilo_principal,
+             sg.id_estilo::text AS id_estilo_grado, sg.nombre AS estilo_grado
       FROM alumnos a
-      JOIN grados g ON g.id_grado = a.id_grado
+      LEFT JOIN grados g ON g.id_grado = a.id_grado
+      LEFT JOIN estilos sp ON sp.id_estilo = a.id_estilo_principal
+      LEFT JOIN estilos sg ON sg.id_estilo = g.id_estilo
       WHERE a.id_alumno = $1
     `, [user.studentId])
     const student = studentResult.rows[0]
@@ -189,14 +197,15 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         ORDER BY gf.es_opcional, e.nombre, f.nombre
       `, [user.studentId, student.id_grado]),
       pool.query<{ id_instructor: string; especialidad: string | null; fecha_contratacion: string | null; activo: boolean; estilos: string[] }>(`
-        SELECT i.id_instructor::text, i.especialidad,
+        SELECT i.id_instructor::text, sp.nombre AS especialidad,
                to_char(i.fecha_contratacion, 'YYYY-MM-DD') AS fecha_contratacion, i.activo,
                COALESCE(array_agg(e.nombre ORDER BY e.nombre) FILTER (WHERE e.id_estilo IS NOT NULL), '{}') AS estilos
         FROM instructores i
+        LEFT JOIN estilos sp ON sp.id_estilo = i.id_estilo_especialidad
         LEFT JOIN instructor_estilo ie ON ie.id_instructor = i.id_instructor
         LEFT JOIN estilos e ON e.id_estilo = ie.id_estilo
         WHERE i.id_alumno = $1
-        GROUP BY i.id_instructor
+        GROUP BY i.id_instructor, sp.nombre
       `, [user.studentId]),
     ])
     const instructorRow = instructor.rows[0]
@@ -211,14 +220,22 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         joinedOn: student.fecha_ingreso,
         active: student.activo,
         isInstructor: student.es_instructor,
+        mainStyle: student.id_estilo_principal
+          ? { id: Number(student.id_estilo_principal), name: student.estilo_principal! }
+          : null,
       },
-      grade: {
-        id: Number(student.id_grado),
-        name: student.grado_nombre,
-        beltColor: student.color_cinturon,
-        order: student.orden_grado,
-        requiredForms: student.formas_requeridas,
-      },
+      grade: student.id_grado
+        ? {
+          id: Number(student.id_grado),
+          name: student.grado_nombre!,
+          beltColor: student.color_cinturon!,
+          order: student.orden_grado!,
+          requiredForms: student.formas_requeridas!,
+          style: student.id_estilo_grado
+            ? { id: Number(student.id_estilo_grado), name: student.estilo_grado! }
+            : null,
+        }
+        : null,
       knownForms: knownForms.rows.map((form) => ({
         id: Number(form.id_forma),
         name: form.nombre,

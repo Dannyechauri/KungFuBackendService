@@ -52,11 +52,16 @@ async function withAdminClient<T>(callback: (client: InstanceType<typeof Client>
 
 async function seedAccountsAndCourses() {
   if (!pool) throw new Error('Test database pool has not been initialized.')
-  const grade = await pool.query<{ id_grado: number }>(`
-    INSERT INTO grados (nombre, orden_grado, color_cinturon, formas_requeridas)
-    VALUES ('Test cintura', 101, 'Negro', 0)
-    RETURNING id_grado
+  const style = await pool.query<{ id_estilo: number }>(`
+    INSERT INTO estilos (nombre, descripcion)
+    VALUES ('Estilo test', 'Estilo para validar claves foráneas')
+    RETURNING id_estilo
   `)
+  const grade = await pool.query<{ id_grado: number }>(`
+    INSERT INTO grados (nombre, orden_grado, color_cinturon, formas_requeridas, id_estilo)
+    VALUES ('Test cintura', 101, 'Negro', 0, $1)
+    RETURNING id_grado
+  `, [style.rows[0]!.id_estilo])
   const passwordHash = await bcrypt.hash('test-password-123', 4)
   const admin = await pool.query<{ id_administrador: number }>(`
     INSERT INTO administradores (nombre, fecha_inicio, correo_electronico, password_hash)
@@ -65,13 +70,13 @@ async function seedAccountsAndCourses() {
   `, [passwordHash])
   const instructorAccount = async (matricula: string, email: string, nombre: string) => {
     const account = await pool.query<{ id_alumno: number }>(`
-      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, id_grado, correo_electronico, password_hash, nombre, es_instructor)
-      VALUES ($1, CURRENT_DATE, TRUE, $2, $3, $4, $5, TRUE)
+      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre, es_instructor)
+      VALUES ($1, CURRENT_DATE, TRUE, $2, $6, $3, $4, $5, TRUE)
       RETURNING id_alumno
-    `, [matricula, grade.rows[0]!.id_grado, email, passwordHash, nombre])
+    `, [matricula, grade.rows[0]!.id_grado, email, passwordHash, nombre, style.rows[0]!.id_estilo])
     const linked = await pool.query<{ id_instructor: number }>(
-      `UPDATE instructores SET especialidad = 'Prueba' WHERE id_alumno = $1 RETURNING id_instructor`,
-      [account.rows[0]!.id_alumno],
+      `UPDATE instructores SET id_estilo_especialidad = $2 WHERE id_alumno = $1 RETURNING id_instructor`,
+      [account.rows[0]!.id_alumno, style.rows[0]!.id_estilo],
     )
     return { studentId: Number(account.rows[0]!.id_alumno), instructorId: Number(linked.rows[0]!.id_instructor) }
   }
@@ -83,16 +88,11 @@ async function seedAccountsAndCourses() {
   const secondRoom = await pool.query<{ id_sala: number }>(`
     INSERT INTO salas (nombre) VALUES ('Sala Tatami') RETURNING id_sala
   `)
-  const style = await pool.query<{ id_estilo: number }>(`
-    INSERT INTO estilos (nombre, descripcion)
-    VALUES ('Estilo test', 'Estilo para validar claves foráneas')
-    RETURNING id_estilo
-  `)
   const student = await pool.query<{ id_alumno: number }>(`
-    INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, correo_electronico, password_hash, nombre)
-    VALUES ('TEST-001', CURRENT_DATE, TRUE, DATE '2000-01-01', $1, 'student@test.invalid', $2, 'Alumno test')
+    INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+    VALUES ('TEST-001', CURRENT_DATE, TRUE, DATE '2000-01-01', $1, $3, 'student@test.invalid', $2, 'Alumno test')
     RETURNING id_alumno
-  `, [grade.rows[0]!.id_grado, passwordHash])
+  `, [grade.rows[0]!.id_grado, passwordHash, style.rows[0]!.id_estilo])
   const habitual = await pool.query<{ id_curso: number }>(`
     INSERT INTO cursos (nombre, tema, descripcion, tipo_curso)
     VALUES ('Clase habitual test', 'Técnica', 'Sesión recurrente', 'HABITUAL')
@@ -226,7 +226,7 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(adminCookie),
-      payload: { numero_matricula: 'TEST-FLAG', fecha_ingreso: '2092-01-01', nombre: 'Toggle Ñandú', id_grado: ids.grade, correo_electronico: 'toggle@test.invalid' },
+      payload: { numero_matricula: 'TEST-FLAG', fecha_ingreso: '2092-01-01', nombre: 'Toggle Ñandú', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'toggle@test.invalid' },
     })
     expect(created.statusCode).toBe(200)
     expect(created.json()).not.toHaveProperty('password_hash')
@@ -276,7 +276,7 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(adminCookie),
-      payload: { numero_matricula: 'TEST-PWD', fecha_ingreso: '2092-01-01', nombre: 'José Pérez', id_grado: ids.grade, correo_electronico: 'pwd@test.invalid' },
+      payload: { numero_matricula: 'TEST-PWD', fecha_ingreso: '2092-01-01', nombre: 'José Pérez', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'pwd@test.invalid' },
     })
     const studentId = created.json().id_alumno
     expect((await login('pwd@test.invalid', 'joseperez')).response.statusCode).toBe(200)
@@ -458,6 +458,13 @@ describe('auth and backwards-compatible database API', () => {
       expect.objectContaining({ name: 'id_sala', foreignKey: { tableName: 'salas', columnName: 'id_sala' } }),
     ]))
 
+    // La clave compuesta alumno → (grado, estilo) no debe alterar los selectores de estilo y grado.
+    const studentMetadata = await app.inject({ url: '/api/database/tables/alumnos/columns', headers: authHeaders(cookie) })
+    expect(studentMetadata.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'id_estilo_principal', foreignKey: { tableName: 'estilos', columnName: 'id_estilo' } }),
+      expect.objectContaining({ name: 'id_grado', foreignKey: { tableName: 'grados', columnName: 'id_grado' } }),
+    ]))
+
     const inserted = await app.inject({
       method: 'POST',
       url: '/api/database/tables/cursos/rows',
@@ -626,7 +633,7 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(adminCookie),
-      payload: { numero_matricula: 'TEST-PWD-RESET', fecha_ingreso: '2092-01-01', activo: true, nombre: 'Alumna reset', correo_electronico: 'reset@test.invalid', password_hash: 'clave-inicial-1', id_grado: ids.grade },
+      payload: { numero_matricula: 'TEST-PWD-RESET', fecha_ingreso: '2092-01-01', activo: true, nombre: 'Alumna reset', correo_electronico: 'reset@test.invalid', password_hash: 'clave-inicial-1', id_grado: ids.grade, id_estilo_principal: ids.style },
     })
     expect(created.statusCode).toBe(200)
     const { cookie: studentCookie } = await login('reset@test.invalid', 'clave-inicial-1')
@@ -650,9 +657,89 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(cookie),
-      payload: { numero_matricula: 'TEST-BAD-DATE', fecha_ingreso: '2093-02-30', activo: true, nombre: 'Fecha imposible', id_grado: ids.grade },
+      payload: { numero_matricula: 'TEST-BAD-DATE', fecha_ingreso: '2093-02-30', activo: true, nombre: 'Fecha imposible', id_grado: ids.grade, id_estilo_principal: ids.style },
     })
     expect(course.statusCode).toBe(400)
+  })
+
+  it('keeps a student grade inside their main style and requires a style for grades', async () => {
+    const cookie = await sessionCookie('admin@test.invalid')
+    const otherStyle = Number((await pool.query<{ id_estilo: number }>(
+      `INSERT INTO estilos (nombre) VALUES ('Estilo alumno test') RETURNING id_estilo`,
+    )).rows[0]!.id_estilo)
+    const createStudent = (code: string, extra: Record<string, unknown>) => app.inject({
+      method: 'POST',
+      url: '/api/database/tables/alumnos/rows',
+      headers: authHeaders(cookie),
+      payload: { numero_matricula: code, fecha_ingreso: '2092-01-01', nombre: code, ...extra },
+    })
+    // Estilo y grado son opcionales al crear el alumno.
+    const bare = await createStudent('TEST-BARE', {})
+    expect(bare.statusCode).toBe(200)
+    expect(bare.json()).toMatchObject({ id_grado: null, id_estilo_principal: null })
+    expect((await createStudent('TEST-OK', { id_estilo_principal: ids.style, id_grado: ids.grade })).statusCode).toBe(200)
+    // Un grado exige estilo y debe ser del estilo del alumno.
+    expect((await createStudent('TEST-NO-STYLE', { id_grado: ids.grade })).statusCode).toBe(400)
+    expect((await createStudent('TEST-OTHER', { id_estilo_principal: otherStyle, id_grado: ids.grade })).statusCode).toBe(400)
+
+    const studentId = bare.json().id_alumno
+    const update = (payload: Record<string, unknown>) => app.inject({
+      method: 'PUT',
+      url: `/api/database/tables/alumnos/rows/${studentId}`,
+      headers: authHeaders(cookie),
+      payload,
+    })
+    expect((await update({ id_grado: ids.grade })).statusCode).toBe(400)
+    expect((await update({ id_estilo_principal: ids.style, id_grado: ids.grade })).statusCode).toBe(200)
+    expect((await update({ id_estilo_principal: otherStyle })).statusCode).toBe(400)
+    expect((await update({ id_estilo_principal: otherStyle, id_grado: '' })).statusCode).toBe(200)
+    expect((await update({ id_estilo_principal: null })).statusCode).toBe(200)
+
+    const grade = await app.inject({
+      method: 'POST',
+      url: '/api/database/tables/grados/rows',
+      headers: authHeaders(cookie),
+      payload: { nombre: 'Grado sin estilo', orden_grado: 9001, color_cinturon: 'Rojo', formas_requeridas: 0 },
+    })
+    expect(grade.statusCode).toBe(400)
+  })
+
+  it('allows the same grade order in different styles but not within one style', async () => {
+    const cookie = await sessionCookie('admin@test.invalid')
+    const otherStyle = Number((await pool.query<{ id_estilo: number }>(
+      `INSERT INTO estilos (nombre) VALUES ('Estilo orden test') RETURNING id_estilo`,
+    )).rows[0]!.id_estilo)
+    const create = (style: number, name: string) => app.inject({
+      method: 'POST',
+      url: '/api/database/tables/grados/rows',
+      headers: authHeaders(cookie),
+      payload: { nombre: name, orden_grado: 9100, color_cinturon: 'Rojo', formas_requeridas: 0, id_estilo: style },
+    })
+    expect((await create(ids.style, 'Orden estilo A')).statusCode).toBe(200)
+    expect((await create(otherStyle, 'Orden estilo B')).statusCode).toBe(200)
+    expect((await create(ids.style, 'Orden repetido')).statusCode).toBe(409)
+  })
+
+  it('requires a style as the instructor specialty', async () => {
+    const cookie = await sessionCookie('admin@test.invalid')
+    const update = (payload: Record<string, unknown>) => app.inject({
+      method: 'PUT',
+      url: `/api/database/tables/instructores/rows/${ids.instructor}`,
+      headers: authHeaders(cookie),
+      payload,
+    })
+    expect((await update({ id_estilo_especialidad: '' })).statusCode).toBe(400)
+    expect((await update({ id_estilo_especialidad: null })).statusCode).toBe(400)
+    const saved = await update({ id_estilo_especialidad: ids.style })
+    expect(saved.statusCode).toBe(200)
+    expect(saved.json()).toMatchObject({ id_estilo_especialidad: String(ids.style) })
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/database/tables/instructores/rows',
+      headers: authHeaders(cookie),
+      payload: { nombre: 'Instructor sin estilo', fecha_contratacion: '2092-01-01' },
+    })
+    expect(created.statusCode).toBe(400)
   })
 
   it('blocks student writes to generic tables and their access to admin data', async () => {
@@ -761,9 +848,9 @@ describe('auth and backwards-compatible database API', () => {
     const body = studentProfile.json()
     expect(body.student).toMatchObject({ id: ids.student, name: 'Alumno test', birthDate: '2000-01-01', isInstructor: false })
     expect(body.student).not.toHaveProperty('password_hash')
-    expect(body.grade).toMatchObject({ id: ids.grade, name: 'Test cintura' })
-    expect(body.knownForms).toEqual([
-      { id: knownForm, name: 'Forma perfil sabida', description: 'Primera forma', style: 'Estilo test', learnedOn: '2091-03-04' },
+    expect(body.grade).toMatchObject({ id: ids.grade, name: 'Test cintura', style: { id: ids.style, name: 'Estilo test' } })
+    expect(body.student.mainStyle).toEqual({ id: ids.style, name: 'Estilo test' })
+    expect(body.knownForms).toEqual([      { id: knownForm, name: 'Forma perfil sabida', description: 'Primera forma', style: 'Estilo test', learnedOn: '2091-03-04' },
     ])
     expect(adminKnownForms.json()).toHaveLength(body.knownForms.length)
     expect(adminKnownForms.json().map((form: { id_forma: string }) => Number(form.id_forma)))
@@ -779,7 +866,7 @@ describe('auth and backwards-compatible database API', () => {
     expect(instructorProfile.statusCode).toBe(200)
     expect(instructorProfile.json().student.name).toBe('Instructor dos')
     expect(instructorProfile.json().knownForms).toEqual([])
-    expect(instructorProfile.json().instructor).toMatchObject({ id: ids.secondInstructor, specialty: 'Prueba', active: true })
+    expect(instructorProfile.json().instructor).toMatchObject({ id: ids.secondInstructor, specialty: 'Estilo test', active: true })
     expect((await app.inject({
       url: `/api/database/students/${ids.student}/known-forms`,
       headers: authHeaders(instructorCookie),
@@ -957,10 +1044,10 @@ describe('daily performance API', () => {
     await pool.query('INSERT INTO grado_forma (id_grado, id_forma) VALUES ($1, $2)', [ids.grade, gradeForm])
     await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)', [ids.student, knownForm])
     const extraWitness = await pool.query<{ id_alumno: number }>(`
-      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, correo_electronico, password_hash, nombre)
-      VALUES ('TEST-WIT-3', CURRENT_DATE, TRUE, DATE '2000-01-03', $1, 'witness3@test.invalid', $2, 'Testigo extra')
+      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+      VALUES ('TEST-WIT-3', CURRENT_DATE, TRUE, DATE '2000-01-03', $1, $3, 'witness3@test.invalid', $2, 'Testigo extra')
       RETURNING id_alumno
-    `, [ids.grade, await bcrypt.hash('test-password-123', 4)])
+    `, [ids.grade, await bcrypt.hash('test-password-123', 4), ids.style])
     const extraWitnessId = Number(extraWitness.rows[0]!.id_alumno)
     const { cookie: studentCookie } = await login('student@test.invalid')
     const suggestedForms = await app.inject({ url: '/api/performance/forms', headers: authHeaders(studentCookie) })
@@ -1124,8 +1211,8 @@ describe('daily performance API', () => {
     const passwordHash = await bcrypt.hash('test-password-123', 4)
     for (const rankNumber of [1, 2, 3]) {
       const student = await pool.query<{ id_alumno: number }>(`
-        INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, correo_electronico, password_hash, nombre)
-        VALUES ($1, CURRENT_DATE, TRUE, DATE '2000-02-01', $2, $3, $4, $5)
+        INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+        VALUES ($1, CURRENT_DATE, TRUE, DATE '2000-02-01', $2, $6, $3, $4, $5)
         RETURNING id_alumno
       `, [
         `TEST-RANK-${rankNumber}`,
@@ -1133,6 +1220,7 @@ describe('daily performance API', () => {
         `rank${rankNumber}@test.invalid`,
         passwordHash,
         `Ranking miembro ${rankNumber}`,
+        ids.style,
       ])
       const studentId = Number(student.rows[0]!.id_alumno)
       rankingMembers.push(studentId)
@@ -1222,10 +1310,10 @@ describe('daily performance API', () => {
 
   it('rejects the record when two confirmations can no longer be reached', async () => {
     const extraWitness = await pool.query<{ id_alumno: number }>(`
-      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, correo_electronico, password_hash, nombre)
-      VALUES ('TEST-WIT-4', CURRENT_DATE, TRUE, DATE '2000-01-04', $1, 'witness4@test.invalid', $2, 'Otro testigo')
+      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, fecha_nacimiento, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+      VALUES ('TEST-WIT-4', CURRENT_DATE, TRUE, DATE '2000-01-04', $1, $3, 'witness4@test.invalid', $2, 'Otro testigo')
       RETURNING id_alumno
-    `, [ids.grade, await bcrypt.hash('test-password-123', 4)])
+    `, [ids.grade, await bcrypt.hash('test-password-123', 4), ids.style])
     const extraWitnessId = Number(extraWitness.rows[0]!.id_alumno)
     const { cookie: studentCookie } = await login('student@test.invalid')
     const created = await app.inject({
@@ -2064,9 +2152,9 @@ describe('agenda API', () => {
     const passwordHash = await bcrypt.hash('test-password-123', 4)
     for (const [index, email] of ['part.a@test.invalid', 'part.b@test.invalid'].entries()) {
       await pool.query(`
-        INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, id_grado, correo_electronico, password_hash, nombre)
-        VALUES ($1, CURRENT_DATE, TRUE, $2, $3, $4, $5)
-      `, [`TEST-PART-${index}`, ids.grade, email, passwordHash, `Participante ${index === 0 ? 'A' : 'B'}`])
+        INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+        VALUES ($1, CURRENT_DATE, TRUE, $2, $6, $3, $4, $5)
+      `, [`TEST-PART-${index}`, ids.grade, email, passwordHash, `Participante ${index === 0 ? 'A' : 'B'}`, ids.style])
     }
     const { cookie: aCookie } = await login('part.a@test.invalid')
     const { cookie: bCookie } = await login('part.b@test.invalid')
@@ -2217,10 +2305,10 @@ describe('agenda API', () => {
     expect(adminCookie).toBeDefined()
     const passwordHash = await bcrypt.hash('test-password-123', 4)
     const student = await pool.query<{ id_alumno: string }>(`
-      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, id_grado, correo_electronico, password_hash, nombre)
-      VALUES ('TEST-BAJA', CURRENT_DATE, TRUE, $1, 'baja@test.invalid', $2, 'Alumno baja')
+      INSERT INTO alumnos (numero_matricula, fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+      VALUES ('TEST-BAJA', CURRENT_DATE, TRUE, $1, $3, 'baja@test.invalid', $2, 'Alumno baja')
       RETURNING id_alumno
-    `, [ids.grade, passwordHash])
+    `, [ids.grade, passwordHash, ids.style])
     const studentId = student.rows[0]!.id_alumno
     const { cookie } = await login('baja@test.invalid')
 
@@ -2291,13 +2379,14 @@ describe('student forms on grade changes', () => {
     )
     const firstOrder = Number(maximumOrder.rows[0]!.next_order)
     const grades = await pool.query<{ id_grado: number; orden_grado: number }>(`
-      INSERT INTO grados (nombre, orden_grado, color_cinturon)
-      VALUES ($1, $2, 'Verde'), ($3, $4, 'Azul'), ($5, $6, 'Negro')
+      INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo)
+      VALUES ($1, $2, 'Verde', $7), ($3, $4, 'Azul', $7), ($5, $6, 'Negro', $7)
       RETURNING id_grado, orden_grado
     `, [
       `Auto inferior ${suffix}`, firstOrder,
       `Auto medio ${suffix}`, firstOrder + 1,
       `Auto superior ${suffix}`, firstOrder + 2,
+      ids.style,
     ])
     const lowerGrade = grades.rows.find((grade) => grade.orden_grado === firstOrder)!
     const middleGrade = grades.rows.find((grade) => grade.orden_grado === firstOrder + 1)!
@@ -2325,6 +2414,7 @@ describe('student forms on grade changes', () => {
         fecha_ingreso: '2092-01-01',
         nombre: `Alumno manual ${suffix}`,
         id_grado: middleGrade.id_grado,
+        id_estilo_principal: ids.style,
         correo_electronico: `manual-${suffix}@test.invalid`,
       },
     })
@@ -2378,10 +2468,10 @@ describe('student forms on grade changes', () => {
       'SELECT COALESCE(MAX(orden_grado), 0) + 1 AS next_order FROM grados',
     )
     const promotedGrade = await pool.query<{ id_grado: number }>(`
-      INSERT INTO grados (nombre, orden_grado, color_cinturon)
-      VALUES ('Ascenso de prueba', $1, 'Negro')
+      INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo)
+      VALUES ('Ascenso de prueba', $1, 'Negro', $2)
       RETURNING id_grado
-    `, [Number(maximumOrder.rows[0]!.next_order)])
+    `, [Number(maximumOrder.rows[0]!.next_order), ids.style])
     const { cookie: adminCookie } = await login('admin@test.invalid')
     const update = await app.inject({
       method: 'PUT',

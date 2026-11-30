@@ -105,7 +105,7 @@ export async function createApp({ pool, runMigrations = config.nodeEnv !== 'prod
     if (pgCode === '23505') return reply.code(409).send({ message: 'Ya existe un registro con esos datos.' })
     if (pgCode === '23001') return reply.code(409).send({ message: 'No se pueden borrar asistencias de fechas pasadas.' })
     // 22007/22008: fecha u hora imposible (por ejemplo, 30 de febrero); 22003: número fuera de rango.
-    if (['23503', '23514', '22P02', '22007', '22008', '22003', '22001'].includes(pgCode ?? '')) {
+    if (['23502', '23503', '23514', '22P02', '22007', '22008', '22003', '22001'].includes(pgCode ?? '')) {
       return reply.code(400).send({ message: 'Los datos enviados no son válidos.' })
     }
 
