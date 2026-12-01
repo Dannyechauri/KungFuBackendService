@@ -32,9 +32,9 @@ type TableColumnInfo = {
 }
 
 const identifierPattern = /^[a-zA-Z_][a-zA-Z0-9_]*$/u
-const internalTables = new Set(['api_sessions', 'flyway_schema_history', 'node_schema_history'])
+const internalTables = new Set(['api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
 const unlistedTables = new Set(['alumno_comentarios', 'asistencias_curso'])
-const blockedAllMutationTables = new Set(['alumno_comentarios', 'api_sessions', 'flyway_schema_history', 'node_schema_history'])
+const blockedAllMutationTables = new Set(['alumno_comentarios', ...internalTables])
 const selfServiceTables = new Set(['asistencias_curso'])
 const passwordTables = new Set(['alumnos', 'administradores'])
 const instructorVisibleTables = new Set(['alumnos', 'cursos', 'formas', 'estilos', 'cursos_agendados', 'horarios_recurrentes'])
@@ -48,6 +48,7 @@ const instructorHiddenColumns: Record<string, ReadonlySet<string>> = {
 }
 
 function hiddenColumnsFor(user: SessionUser | null, tableName: string): ReadonlySet<string> {
+  if (tableName === 'cursos_agendados') return new Set(['oculto_calendario'])
   if (user?.role === Roles.INSTRUCTOR) return instructorHiddenColumns[tableName] ?? new Set()
   return new Set()
 }
@@ -278,7 +279,7 @@ async function assertUniqueEmail(pool: Pool, tableName: string, payload: Row) {
 }
 
 async function insertRow(pool: Pool, tableName: string, payload: Row, user: SessionUser) {
-  if (tableName === 'instructores') assertInstructorSpecialty(payload, true)
+  if (tableName === 'instructores') throw new ApiError(400, 'Crea un alumno y márcalo como instructor.')
   if (tableName === 'alumnos') await assertStudentGradeMatchesStyle(pool, payload)
   if (tableName === 'administradores') {
     if (typeof payload.password_hash !== 'string' || !payload.password_hash.trim()) {
@@ -370,7 +371,12 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
 }
 
 async function updateRow(pool: Pool, tableName: string, id: string, payload: Row, user: SessionUser) {
-  if (tableName === 'instructores') assertInstructorSpecialty(payload, false)
+  if (tableName === 'instructores') {
+    assertInstructorSpecialty(payload, false)
+    if (['id_alumno', 'nombre', 'activo'].some((key) => payload[key] !== undefined)) {
+      throw new ApiError(400, 'Modifica el nombre o el estado desde la ficha del alumno vinculado.')
+    }
+  }
   if (tableName === 'alumnos') await assertStudentGradeMatchesStyle(pool, payload, id)
   if (tableName === 'salas') {
     const columns = await tableColumns(pool, tableName)
@@ -389,16 +395,16 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
              to_char(fecha_hora, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora,
              to_char(fecha_hora_fin, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora_fin,
              activo
-      FROM cursos_agendados WHERE id_curso_agendado::text = $1
+      FROM cursos_agendados WHERE id_curso_agendado::text = $1 AND NOT oculto_calendario
     `, [id])
     const row = existing.rows[0]
     if (!row) throw new ApiError(404, 'No se encontró el registro que se quería actualizar.')
-    if (payload.activo === false || payload.activo === 'false') {
+    if (row.activo !== false && (payload.activo === false || payload.activo === 'false')) {
       await cancelCalendarEvent(pool, Number(id), calendarActor(user))
       return { ...row, activo: false }
     }
     if (row.activo === false && (payload.activo === true || payload.activo === 'true')) {
-      throw new ApiError(409, 'Una actividad cancelada no se puede reactivar; crea una nueva sesión.')
+      throw new ApiError(409, 'Restaura la actividad desde el calendario.')
     }
     await updateCalendarEvent(pool, Number(id), {
       courseId: Number(payload.id_curso ?? row.id_curso),
@@ -502,6 +508,40 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
   if (tableName === 'horarios_recurrentes') {
     await cancelRecurringRule(pool, Number(id), calendarActor(user))
     return true
+  }
+
+  if (tableName === 'alumnos') {
+    const [studentId] = parsePrimaryKeyValues(id, 1)
+    const instructor = await pool.query('SELECT 1 FROM instructores WHERE id_alumno::text = $1', [studentId])
+    if (instructor.rows[0]) {
+      throw new ApiError(409, 'Elimina primero el registro de instructor vinculado a este alumno.')
+    }
+  }
+
+  if (tableName === 'instructores') {
+    const [instructorId] = parsePrimaryKeyValues(id, 1)
+    return inTransaction(pool, async (client) => {
+      const instructor = await client.query<{ id_alumno: string }>(
+        'SELECT id_alumno::text FROM instructores WHERE id_instructor::text = $1 FOR UPDATE', [instructorId],
+      )
+      if (!instructor.rows[0]) return false
+      const assigned = await client.query<{ active: boolean; historical: boolean }>(`
+        SELECT
+          EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1 AND activo)
+          OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1 AND activo) AS active,
+          EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1)
+          OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1) AS historical
+      `, [instructorId])
+      if (assigned.rows[0]?.active) {
+        throw new ApiError(409, 'Este instructor tiene clases u horarios asignados y no puede borrarse hasta reasignar al instructor en esas clases y horarios.')
+      }
+      if (assigned.rows[0]?.historical) {
+        throw new ApiError(409, 'Este instructor no puede borrarse porque está asociado al historial de clases u horarios cancelados.')
+      }
+      await client.query('UPDATE alumnos SET es_instructor = FALSE WHERE id_alumno = $1', [instructor.rows[0].id_alumno])
+      const deleted = await client.query('DELETE FROM instructores WHERE id_instructor::text = $1', [instructorId])
+      return (deleted.rowCount ?? 0) > 0
+    })
   }
 
   await ensureTableExists(pool, tableName)
@@ -704,7 +744,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       const limit = Number.isFinite(limitValue) ? Math.min(500, Math.max(1, Math.trunc(limitValue))) : 100
       const keys = await primaryKeyColumns(pool, tableName)
       const order = keys.length ? ` ORDER BY ${keys.map(quoteIdentifier).join(', ')} DESC` : ''
-      const result = await pool.query<Row>(`SELECT * FROM ${quoteIdentifier(tableName)}${order} LIMIT $1`, [limit])
+      const filter = tableName === 'cursos_agendados' ? ' WHERE NOT oculto_calendario' : ''
+      const result = await pool.query<Row>(`SELECT * FROM ${quoteIdentifier(tableName)}${filter}${order} LIMIT $1`, [limit])
       const hidden = hiddenColumnsFor(user, tableName)
       return result.rows.map((row) => withoutColumns(withoutPasswordHash(row), hidden))
     },

@@ -1,0 +1,2 @@
+ALTER TABLE cursos_agendados
+    ADD COLUMN IF NOT EXISTS oculto_calendario BOOLEAN NOT NULL DEFAULT FALSE;

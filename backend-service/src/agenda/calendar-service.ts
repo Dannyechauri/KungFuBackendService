@@ -168,7 +168,7 @@ function validateEventInterval(startAt: string, endAt: string) {
   return { start, end }
 }
 
-async function assertCourseAndInstructor(client: PoolClient, courseId: number, instructorId: number, habitualOnly = false) {
+async function assertCourseAndInstructor(client: PoolClient, courseId: number, instructorId: number, habitualOnly = false, allowInactiveInstructor = false) {
   const course = await client.query<{ tipo_curso: string }>(
     'SELECT tipo_curso FROM cursos WHERE id_curso = $1',
     [courseId],
@@ -178,8 +178,8 @@ async function assertCourseAndInstructor(client: PoolClient, courseId: number, i
     throw new ApiError(400, 'Solo se pueden crear horarios recurrentes para clases habituales.')
   }
   const instructor = await client.query(
-    'SELECT id_instructor FROM instructores WHERE id_instructor = $1 AND (activo IS NULL OR activo = TRUE)',
-    [instructorId],
+    'SELECT id_instructor FROM instructores WHERE id_instructor = $1 AND ($2::boolean OR activo IS NULL OR activo = TRUE)',
+    [instructorId, allowInactiveInstructor],
   )
   if (!instructor.rows[0]) throw new ApiError(404, 'No se encontró un instructor activo.')
 }
@@ -278,7 +278,9 @@ async function materializeRules(
     while (date < until) {
       if (dateToWeekday(date) === Number(rule.dia_semana)) {
         const existing = await client.query(
-          'SELECT id_curso_agendado FROM cursos_agendados WHERE id_horario_recurrente = $1 AND fecha_recurrencia = $2::date',
+          `SELECT 1 FROM cursos_agendados WHERE id_horario_recurrente = $1 AND fecha_recurrencia = $2::date
+           UNION ALL
+           SELECT 1 FROM excepciones_horario_recurrente WHERE id_horario_recurrente = $1 AND fecha_recurrencia = $2::date`,
           [rule.id_horario_recurrente, date],
         )
         if (!existing.rows[0]) {
@@ -397,7 +399,7 @@ export async function listCalendarEvents(pool: Pool, from: string, to: string, r
   await ensureCalendarOccurrences(pool, range.fromDate, range.toDateExclusive)
 
   const result = await pool.query<EventRow>(`${eventSelect}
-    WHERE ca.fecha_hora < $2::timestamp AND ca.fecha_hora_fin > $1::timestamp
+    WHERE ca.fecha_hora < $2::timestamp AND ca.fecha_hora_fin > $1::timestamp AND NOT ca.oculto_calendario
       AND ($3::bigint IS NULL OR ca.id_sala = $3)
       AND (
         ca.estado_instructor = 'ACEPTADO'
@@ -596,17 +598,18 @@ export async function updateCalendarEvent(pool: Pool, id: number, input: Calenda
       fecha_hora_fin: string
       id_horario_recurrente: number | null
       fecha_recurrencia: string | null
+      activo: boolean
       creador_rol: string | null
       creador_id: string | null
     }>(`
       SELECT id_curso, id_instructor, id_sala,
              to_char(fecha_hora, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora,
              to_char(fecha_hora_fin, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora_fin,
-             id_horario_recurrente, fecha_recurrencia::text, creador_rol, creador_id::text
-      FROM cursos_agendados WHERE id_curso_agendado = $1 AND activo = TRUE
+             id_horario_recurrente, fecha_recurrencia::text, creador_rol, creador_id::text, activo
+      FROM cursos_agendados WHERE id_curso_agendado = $1 AND NOT oculto_calendario
     `, [id])
     const old = existing.rows[0]
-    if (!old) throw new ApiError(404, 'No se encontró una actividad activa con ese identificador.')
+    if (!old) throw new ApiError(404, 'No se encontró la actividad.')
     assertCanModify(old, actor)
 
     const courseId = input.courseId ?? Number(old.id_curso)
@@ -617,9 +620,9 @@ export async function updateCalendarEvent(pool: Pool, id: number, input: Calenda
     const endAt = input.endAt ?? old.fecha_hora_fin
     const interval = validateEventInterval(startAt, endAt)
     await materializeRules(client, interval.start.slice(0, 10), addDays(interval.end.slice(0, 10), 1))
-    await assertCourseAndInstructor(client, courseId, instructorId)
+    await assertCourseAndInstructor(client, courseId, instructorId, false, !old.activo && instructorId === Number(old.id_instructor))
     if (roomId !== null && roomId !== oldRoomId) await assertActiveRoom(client, roomId)
-    await assertAvailable(client, roomId, interval.start, interval.end, id)
+    if (old.activo) await assertAvailable(client, roomId, interval.start, interval.end, id)
     await assertLimitFitsEvent(client, id, input.participantLimit)
     const scheduleChanged = courseId !== Number(old.id_curso)
       || instructorId !== Number(old.id_instructor)
@@ -631,7 +634,7 @@ export async function updateCalendarEvent(pool: Pool, id: number, input: Calenda
     let nextState: 'PENDIENTE' | 'ACEPTADO' | null = null
     if (instructorId !== Number(old.id_instructor)) {
       nextState = actor.role === 'INSTRUCTOR' && actor.instructorId === instructorId ? 'ACEPTADO' : 'PENDIENTE'
-      if (nextState === 'PENDIENTE') {
+      if (nextState === 'PENDIENTE' && old.activo) {
         const enrolled = await client.query(
           "SELECT 1 FROM participaciones_evento WHERE id_curso_agendado = $1 AND rol = 'ALUMNO' LIMIT 1",
           [id],
@@ -752,23 +755,57 @@ export async function cancelCalendarEvent(pool: Pool, id: number, actor: Calenda
   })
 }
 
+export async function restoreCalendarEvent(pool: Pool, id: number, actor: CalendarActor) {
+  return inTransaction(pool, async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
+    const result = await client.query<{
+      activo: boolean; id_curso: number; id_instructor: number; id_sala: number | null
+      fecha_hora: string; fecha_hora_fin: string; creador_rol: string | null; creador_id: string | null
+    }>(`
+      SELECT activo, id_curso, id_instructor, id_sala, creador_rol, creador_id::text,
+             to_char(fecha_hora, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora,
+             to_char(fecha_hora_fin, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora_fin
+      FROM cursos_agendados WHERE id_curso_agendado = $1 AND NOT oculto_calendario FOR UPDATE
+    `, [id])
+    const event = result.rows[0]
+    if (!event) throw new ApiError(404, 'No se encontró la actividad.')
+    assertCanModify(event, actor)
+    if (event.activo) throw new ApiError(409, 'La actividad ya está activa.')
+    await materializeRules(client, event.fecha_hora.slice(0, 10), addDays(event.fecha_hora_fin.slice(0, 10), 1))
+    await assertCourseAndInstructor(client, Number(event.id_curso), Number(event.id_instructor))
+    if (event.id_sala !== null) await assertActiveRoom(client, Number(event.id_sala))
+    await assertAvailable(client, event.id_sala === null ? null : Number(event.id_sala), event.fecha_hora, event.fecha_hora_fin, id)
+    await client.query(`
+      UPDATE cursos_agendados SET activo = TRUE,
+        modificado_manualmente = CASE WHEN id_horario_recurrente IS NOT NULL THEN TRUE ELSE modificado_manualmente END
+      WHERE id_curso_agendado = $1
+    `, [id])
+    await client.query('DELETE FROM avisos_cancelacion_evento WHERE id_curso_agendado = $1', [id])
+    return { id_curso_agendado: id, activo: true }
+  })
+}
+
 export async function deleteCancelledEvent(pool: Pool, id: number) {
   return inTransaction(pool, async (client) => {
     await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
-    const found = await client.query<{ activo: boolean; id_horario_recurrente: number | null; regla_activa: boolean | null }>(`
-      SELECT ca.activo, ca.id_horario_recurrente, hr.activo AS regla_activa
+    const found = await client.query<{ activo: boolean; id_horario_recurrente: string | null; fecha_recurrencia: string | null }>(`
+      SELECT ca.activo, ca.id_horario_recurrente::text, ca.fecha_recurrencia::text
       FROM cursos_agendados ca
-      LEFT JOIN horarios_recurrentes hr ON hr.id_horario_recurrente = ca.id_horario_recurrente
-      WHERE ca.id_curso_agendado = $1
+      WHERE ca.id_curso_agendado = $1 AND NOT ca.oculto_calendario
       FOR UPDATE OF ca
     `, [id])
     const event = found.rows[0]
     if (!event) throw new ApiError(404, 'No se encontró la actividad.')
     if (event.activo) throw new ApiError(409, 'Solo se pueden eliminar actividades canceladas.')
-    // Una sesión borrada de un horario activo se volvería a generar como activa.
-    if (event.id_horario_recurrente !== null && event.regla_activa) {
-      throw new ApiError(409, 'Esta sesión pertenece a un horario habitual activo y se volvería a generar. Cancela el horario para poder eliminarla.')
+    if (event.id_horario_recurrente !== null && event.fecha_recurrencia !== null) {
+      await client.query(`
+        INSERT INTO excepciones_horario_recurrente (id_horario_recurrente, fecha_recurrencia)
+        VALUES ($1, $2::date) ON CONFLICT DO NOTHING
+      `, [event.id_horario_recurrente, event.fecha_recurrencia])
     }
+    await client.query("SELECT set_config('kungfu.delete_cancelled_event', 'true', true)")
+    await client.query('DELETE FROM inscripciones WHERE id_curso_agendado = $1', [id])
+    await client.query('DELETE FROM participaciones_evento WHERE id_curso_agendado = $1', [id])
     await client.query('DELETE FROM cursos_agendados WHERE id_curso_agendado = $1', [id])
     return { id_curso_agendado: id, deleted: true }
   })
