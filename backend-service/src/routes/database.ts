@@ -14,6 +14,7 @@ import {
   createCalendarRoom,
   createRecurringRules,
   materializeUpcomingOccurrences,
+  scheduleLock,
   updateCalendarEvent,
   updateCalendarRoom,
   updateRecurringRule,
@@ -541,10 +542,69 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
 
   if (tableName === 'alumnos') {
     const [studentId] = parsePrimaryKeyValues(id, 1)
-    const instructor = await pool.query('SELECT 1 FROM instructores WHERE id_alumno::text = $1', [studentId])
-    if (instructor.rows[0]) {
-      throw new ApiError(409, 'Elimina primero el registro de instructor vinculado a este alumno.')
-    }
+    return inTransaction(pool, async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
+      const student = await client.query('SELECT 1 FROM alumnos WHERE id_alumno::text = $1 FOR UPDATE', [studentId])
+      if (!student.rowCount) return false
+      await client.query("SELECT set_config('kungfu.delete_student', 'true', true)")
+
+      const instructor = await client.query<{ id_instructor: string }>(
+        'SELECT id_instructor::text FROM instructores WHERE id_alumno::text = $1 FOR UPDATE', [studentId],
+      )
+      const instructorId = instructor.rows[0]?.id_instructor
+      if (instructorId) {
+        await client.query(`
+          INSERT INTO excepciones_horario_recurrente (id_horario_recurrente, fecha_recurrencia)
+          SELECT id_horario_recurrente, fecha_recurrencia
+          FROM cursos_agendados
+          WHERE id_instructor = $1 AND id_horario_recurrente IS NOT NULL AND fecha_recurrencia IS NOT NULL
+          ON CONFLICT DO NOTHING
+        `, [instructorId])
+        await client.query(`
+          DELETE FROM cursos_agendados
+          WHERE id_instructor = $1 OR id_horario_recurrente IN (
+            SELECT id_horario_recurrente FROM horarios_recurrentes WHERE id_instructor = $1
+          )
+        `, [instructorId])
+        await client.query('DELETE FROM horarios_recurrentes WHERE id_instructor = $1', [instructorId])
+        await client.query('DELETE FROM instructor_estilo WHERE id_instructor = $1', [instructorId])
+        await client.query('DELETE FROM instructores WHERE id_instructor = $1', [instructorId])
+        await client.query("UPDATE cursos_agendados SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
+        await client.query("UPDATE horarios_recurrentes SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
+        await client.query("DELETE FROM invitaciones_evento WHERE invitado_por_rol = 'INSTRUCTOR' AND invitado_por_id::text = $1", [studentId])
+        await client.query("DELETE FROM avisos_respuesta_evento WHERE destinatario_rol = 'INSTRUCTOR' AND destinatario_id::text = $1", [studentId])
+        await client.query("DELETE FROM alumno_comentarios WHERE rol_autor = 'INSTRUCTOR' AND id_autor::text = $1", [studentId])
+      }
+
+      const affectedRecords = await client.query<{ id_desempeno: string }>(`
+        SELECT d.id_desempeno::text
+        FROM desempenos_diarios d
+        JOIN desempeno_confirmaciones dc ON dc.id_desempeno = d.id_desempeno
+        WHERE dc.id_alumno_confirmante::text = $1 AND d.id_alumno::text <> $1
+        FOR UPDATE OF d
+      `, [studentId])
+      await client.query('DELETE FROM desempeno_confirmaciones WHERE id_alumno_confirmante::text = $1', [studentId])
+      const recordIds = affectedRecords.rows.map((row) => row.id_desempeno)
+      if (recordIds.length) {
+        await client.query(`
+          UPDATE desempenos_diarios d
+          SET rechazado_en = CURRENT_TIMESTAMP
+          WHERE d.id_desempeno = ANY($1::bigint[])
+            AND d.aprobado_en IS NULL AND d.rechazado_en IS NULL
+            AND (SELECT COUNT(*) FROM desempeno_confirmaciones dc
+                 WHERE dc.id_desempeno = d.id_desempeno AND dc.estado IN ('CONFIRMED', 'PENDING')) < 2
+        `, [recordIds])
+        await client.query(`
+          UPDATE desempeno_confirmaciones dc SET estado = 'NOT_REQUIRED', respondido_en = CURRENT_TIMESTAMP
+          FROM desempenos_diarios d
+          WHERE dc.id_desempeno = d.id_desempeno AND d.id_desempeno = ANY($1::bigint[])
+            AND NOT d.resuelto_por_administrador AND d.rechazado_en IS NOT NULL AND dc.estado = 'PENDING'
+        `, [recordIds])
+      }
+      await client.query("DELETE FROM api_sessions WHERE role = 'USER' AND user_id::text = $1", [studentId])
+      const deleted = await client.query('DELETE FROM alumnos WHERE id_alumno::text = $1', [studentId])
+      return (deleted.rowCount ?? 0) > 0
+    })
   }
 
   if (tableName === 'instructores') {
