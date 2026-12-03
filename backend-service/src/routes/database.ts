@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify'
-import type { Pool } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import { z } from 'zod'
 
 import { hashPassword, isBcryptHash, isEmailAvailable } from '../auth/auth-service.js'
@@ -508,7 +508,49 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
   return withoutPasswordHash(result.rows[0])
 }
 
-async function deleteRow(pool: Pool, tableName: string, id: string, user: SessionUser) {
+async function instructorHasAssignments(db: Pool | PoolClient, instructorId: string) {
+  const result = await db.query<{ assigned: boolean }>(`
+    SELECT EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1)
+      OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1)
+      OR EXISTS (
+        SELECT 1 FROM instructores i JOIN participaciones_serie ps ON ps.id_alumno = i.id_alumno
+        WHERE i.id_instructor::text = $1 AND ps.rol = 'INSTRUCTOR'
+      )
+      OR EXISTS (
+        SELECT 1 FROM instructores i JOIN participaciones_evento pe ON pe.id_alumno = i.id_alumno
+        JOIN cursos_agendados ca ON ca.id_curso_agendado = pe.id_curso_agendado
+        WHERE i.id_instructor::text = $1 AND pe.rol = 'INSTRUCTOR'
+          AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+      )
+      OR EXISTS (
+        SELECT 1 FROM instructores i JOIN invitaciones_evento ie ON ie.id_alumno = i.id_alumno
+        JOIN cursos_agendados ca ON ca.id_curso_agendado = ie.id_curso_agendado
+        WHERE i.id_instructor::text = $1 AND ie.rol = 'INSTRUCTOR'
+          AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+      ) AS assigned
+  `, [instructorId])
+  return result.rows[0]!.assigned
+}
+
+async function deleteInstructorAssignments(client: PoolClient, instructorId: string) {
+  await client.query(`
+    INSERT INTO excepciones_horario_recurrente (id_horario_recurrente, fecha_recurrencia)
+    SELECT id_horario_recurrente, fecha_recurrencia
+    FROM cursos_agendados
+    WHERE id_instructor = $1 AND id_horario_recurrente IS NOT NULL AND fecha_recurrencia IS NOT NULL
+    ON CONFLICT DO NOTHING
+  `, [instructorId])
+  await client.query(`
+    DELETE FROM cursos_agendados
+    WHERE id_instructor = $1 OR id_horario_recurrente IN (
+      SELECT id_horario_recurrente FROM horarios_recurrentes WHERE id_instructor = $1
+    )
+  `, [instructorId])
+  await client.query('DELETE FROM horarios_recurrentes WHERE id_instructor = $1', [instructorId])
+  await client.query('DELETE FROM instructor_estilo WHERE id_instructor = $1', [instructorId])
+}
+
+async function deleteRow(pool: Pool, tableName: string, id: string, user: SessionUser, confirmAssignments = false) {
   if (tableName === 'administradores') {
     // Contar y borrar en la misma transacción con la tabla bloqueada: dos borrados
     // a la vez no pueden dejar la escuela sin ningún administrador.
@@ -553,21 +595,7 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
       )
       const instructorId = instructor.rows[0]?.id_instructor
       if (instructorId) {
-        await client.query(`
-          INSERT INTO excepciones_horario_recurrente (id_horario_recurrente, fecha_recurrencia)
-          SELECT id_horario_recurrente, fecha_recurrencia
-          FROM cursos_agendados
-          WHERE id_instructor = $1 AND id_horario_recurrente IS NOT NULL AND fecha_recurrencia IS NOT NULL
-          ON CONFLICT DO NOTHING
-        `, [instructorId])
-        await client.query(`
-          DELETE FROM cursos_agendados
-          WHERE id_instructor = $1 OR id_horario_recurrente IN (
-            SELECT id_horario_recurrente FROM horarios_recurrentes WHERE id_instructor = $1
-          )
-        `, [instructorId])
-        await client.query('DELETE FROM horarios_recurrentes WHERE id_instructor = $1', [instructorId])
-        await client.query('DELETE FROM instructor_estilo WHERE id_instructor = $1', [instructorId])
+        await deleteInstructorAssignments(client, instructorId)
         await client.query('DELETE FROM instructores WHERE id_instructor = $1', [instructorId])
         await client.query("UPDATE cursos_agendados SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
         await client.query("UPDATE horarios_recurrentes SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
@@ -610,23 +638,29 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
   if (tableName === 'instructores') {
     const [instructorId] = parsePrimaryKeyValues(id, 1)
     return inTransaction(pool, async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
       const instructor = await client.query<{ id_alumno: string }>(
         'SELECT id_alumno::text FROM instructores WHERE id_instructor::text = $1 FOR UPDATE', [instructorId],
       )
       if (!instructor.rows[0]) return false
-      const assigned = await client.query<{ active: boolean; historical: boolean }>(`
-        SELECT
-          EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1 AND activo)
-          OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1 AND activo) AS active,
-          EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1)
-          OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1) AS historical
-      `, [instructorId])
-      if (assigned.rows[0]?.active) {
-        throw new ApiError(409, 'Este instructor tiene clases u horarios asignados y no puede borrarse hasta reasignar al instructor en esas clases y horarios.')
+      if (await instructorHasAssignments(client, instructorId!) && !confirmAssignments) {
+        throw new ApiError(409, 'Este instructor tiene clases, horarios o participaciones como instructor. Confirma su eliminación y vuelve a intentarlo.')
       }
-      if (assigned.rows[0]?.historical) {
-        throw new ApiError(409, 'Este instructor no puede borrarse porque está asociado al historial de clases u horarios cancelados.')
-      }
+      await client.query("SELECT set_config('kungfu.delete_instructor', 'true', true)")
+      await deleteInstructorAssignments(client, instructorId!)
+      await client.query(`
+        DELETE FROM participaciones_evento pe USING cursos_agendados ca
+        WHERE pe.id_curso_agendado = ca.id_curso_agendado
+          AND pe.id_alumno = $1 AND pe.rol = 'INSTRUCTOR'
+          AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+      `, [instructor.rows[0].id_alumno])
+      await client.query("DELETE FROM participaciones_serie WHERE id_alumno = $1 AND rol = 'INSTRUCTOR'", [instructor.rows[0].id_alumno])
+      await client.query(`
+        DELETE FROM invitaciones_evento ie USING cursos_agendados ca
+        WHERE ie.id_curso_agendado = ca.id_curso_agendado
+          AND ie.id_alumno = $1 AND ie.rol = 'INSTRUCTOR'
+          AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+      `, [instructor.rows[0].id_alumno])
       await client.query('UPDATE alumnos SET es_instructor = FALSE WHERE id_alumno = $1', [instructor.rows[0].id_alumno])
       const deleted = await client.query('DELETE FROM instructores WHERE id_instructor::text = $1', [instructorId])
       return (deleted.rowCount ?? 0) > 0
@@ -781,6 +815,14 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     return result.rows
   })
 
+  app.get<{ Params: { instructorId: string } }>('/instructors/:instructorId/deletion-impact', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const [instructorId] = parsePrimaryKeyValues(request.params.instructorId, 1)
+    const instructor = await pool.query('SELECT 1 FROM instructores WHERE id_instructor::text = $1', [instructorId])
+    if (!instructor.rowCount) throw new ApiError(404, 'No se encontró el instructor.')
+    return { hasAssignments: await instructorHasAssignments(pool, instructorId!) }
+  })
+
   app.put<{ Params: { studentId: string; formId: string }; Body: unknown }>(
     '/students/:studentId/forms/:formId/progress', writeLimit, async (request) => {
       requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
@@ -859,7 +901,7 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     return updateRow(pool, tableName, id, request.body ?? {}, user)
   })
 
-  app.delete<{ Params: { tableName: string; id: string } }>('/tables/:tableName/rows/:id', writeLimit, async (request) => {
+  app.delete<{ Params: { tableName: string; id: string }; Querystring: { confirmAssignments?: string } }>('/tables/:tableName/rows/:id', writeLimit, async (request) => {
     const user = requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR, Roles.USER])
     const { tableName, id } = request.params
     assertCanMutate(user, tableName, 'delete')
@@ -872,7 +914,7 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       if (!existing.rows[0]) return { deleted: false }
       assertOwnAttendance(user, existing.rows[0])
     }
-    return { deleted: await deleteRow(pool, tableName, id, user) }
+    return { deleted: await deleteRow(pool, tableName, id, user, request.query.confirmAssignments === 'true') }
   })
 
 }
