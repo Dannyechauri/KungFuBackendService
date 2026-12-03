@@ -32,7 +32,7 @@ type TableColumnInfo = {
 }
 
 const identifierPattern = /^[a-zA-Z_][a-zA-Z0-9_]*$/u
-const internalTables = new Set(['api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
+const internalTables = new Set(['alumno_forma_omitida', 'api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
 const unlistedTables = new Set(['alumno_comentarios', 'asistencias_curso'])
 const blockedAllMutationTables = new Set(['alumno_comentarios', ...internalTables])
 const selfServiceTables = new Set(['asistencias_curso'])
@@ -222,6 +222,7 @@ function assertCanRead(user: SessionUser | null, tableName: string) {
 function assertCanMutate(user: SessionUser, tableName: string, operation: 'create' | 'update' | 'delete') {
   if (blockedAllMutationTables.has(tableName)) throw new ApiError(403, 'No se permite modificar esta tabla.')
   if (user.role === Roles.ADMIN) return
+  if (user.role === Roles.INSTRUCTOR && tableName === 'alumno_forma' && operation === 'delete') return
   if (operation !== 'update' && selfServiceTables.has(tableName)) return
   throw new ApiError(403, 'No tiene permisos para modificar estos datos.')
 }
@@ -352,22 +353,32 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
   const names = Object.keys(data).sort()
   const values = names.map((name) => data[name])
   const placeholders = names.map((_, index) => `$${index + 1}`)
-  const conflictClause = tableName === 'alumno_forma'
-    ? ' ON CONFLICT (id_alumno, id_forma) DO NOTHING'
-    : ''
+  if (tableName === 'alumno_forma') {
+    const saved = await inTransaction(pool, async (client) => {
+      const inserted = await client.query<Row>(
+        `INSERT INTO ${quoteIdentifier(tableName)} (${names.map(quoteIdentifier).join(', ')}) VALUES (${placeholders.join(', ')}) ON CONFLICT (id_alumno, id_forma) DO NOTHING RETURNING *`,
+        values,
+      )
+      const row = inserted.rows[0] ?? (await client.query<Row>(`
+        SELECT * FROM alumno_forma
+        WHERE id_alumno::text = $1 AND id_forma::text = $2
+      `, [data.id_alumno, data.id_forma])).rows[0]
+      if (row) {
+        await client.query(
+          'DELETE FROM alumno_forma_omitida WHERE id_alumno = $1 AND id_forma = $2',
+          [data.id_alumno, data.id_forma],
+        )
+      }
+      return row
+    })
+    return saved ? withoutPasswordHash(saved) : undefined
+  }
+
   const result = await pool.query<Row>(
-    `INSERT INTO ${quoteIdentifier(tableName)} (${names.map(quoteIdentifier).join(', ')}) VALUES (${placeholders.join(', ')})${conflictClause} RETURNING *`,
+    `INSERT INTO ${quoteIdentifier(tableName)} (${names.map(quoteIdentifier).join(', ')}) VALUES (${placeholders.join(', ')}) RETURNING *`,
     values,
   )
-  if (result.rows[0]) return withoutPasswordHash(result.rows[0])
-  if (tableName === 'alumno_forma') {
-    const existing = await pool.query<Row>(`
-      SELECT * FROM alumno_forma
-      WHERE id_alumno::text = $1 AND id_forma::text = $2
-    `, [data.id_alumno, data.id_forma])
-    return existing.rows[0] ? withoutPasswordHash(existing.rows[0]) : undefined
-  }
-  return undefined
+  return result.rows[0] ? withoutPasswordHash(result.rows[0]) : undefined
 }
 
 async function updateRow(pool: Pool, tableName: string, id: string, payload: Row, user: SessionUser) {
@@ -452,6 +463,24 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
       const available = await isEmailAvailable(pool, email, { table: tableName, id: Number(id) })
       if (!available) throw new ApiError(409, 'Ya existe otra cuenta con ese correo electrónico.')
     }
+  }
+
+  if (tableName === 'alumno_forma') {
+    const [studentId, formId] = parsePrimaryKeyValues(id, 2)
+    return inTransaction(pool, async (client) => {
+      const deleted = await client.query<{ id_alumno: string; id_forma: string }>(`
+        DELETE FROM alumno_forma
+        WHERE id_alumno::text = $1 AND id_forma::text = $2
+        RETURNING id_alumno::text, id_forma::text
+      `, [studentId, formId])
+      if (!deleted.rows[0]) return false
+      await client.query(`
+        INSERT INTO alumno_forma_omitida (id_alumno, id_forma)
+        VALUES ($1, $2)
+        ON CONFLICT (id_alumno, id_forma) DO NOTHING
+      `, [studentId, formId])
+      return true
+    })
   }
 
   await ensureTableExists(pool, tableName)

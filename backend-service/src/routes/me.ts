@@ -134,7 +134,6 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     const studentResult = await pool.query<{
       id_alumno: string
       nombre: string
-      numero_matricula: string
       correo_electronico: string | null
       fecha_nacimiento: string | null
       fecha_ingreso: string
@@ -150,7 +149,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       id_estilo_grado: string | null
       estilo_grado: string | null
     }>(`
-      SELECT a.id_alumno::text, a.nombre, a.numero_matricula, a.correo_electronico,
+      SELECT a.id_alumno::text, a.nombre, a.correo_electronico,
              to_char(a.fecha_nacimiento, 'YYYY-MM-DD') AS fecha_nacimiento,
              to_char(a.fecha_ingreso, 'YYYY-MM-DD') AS fecha_ingreso,
              a.activo, a.es_instructor,
@@ -214,7 +213,6 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       student: {
         id: Number(student.id_alumno),
         name: student.nombre,
-        enrollmentNumber: student.numero_matricula,
         email: student.correo_electronico,
         birthDate: student.fecha_nacimiento,
         joinedOn: student.fecha_ingreso,

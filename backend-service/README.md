@@ -91,6 +91,8 @@ El login limita a 10 intentos por combinación de IP y correo cada 15 minutos, e
 
 ## Compatibilidad y secretos
 
+La migracion V46 elimina `alumnos.numero_matricula` y los valores existentes; las fichas de alumnos e instructores ya no guardan ni exponen matricula.
+
 La sesión se envía en una cookie `HttpOnly`, cifrada y revocable; su estado se guarda en PostgreSQL. `SESSION_KEY` debe ser una clave aleatoria hexadecimal de 32 bytes en producción. Las credenciales de la base y esta clave se configuran mediante variables de entorno, nunca en el front.
 
 Para crear la cuenta inicial de administración en un entorno nuevo, configura las variables de base de datos y ejecuta `npm run admin:create` desde este directorio. El comando comprueba que no exista ya una cuenta, aplica migraciones pendientes y solicita contraseña dos veces sin mostrarla en pantalla; requiere una terminal interactiva y una contraseña de al menos 8 caracteres. Guarda las credenciales en el gestor seguro del equipo. Los alumnos (y, marcando `es_instructor`, los instructores) se dan de alta desde el editor Datos con la cuenta ADMIN, que también puede cambiar sus contraseñas; el backend cifra las contraseñas recibidas.

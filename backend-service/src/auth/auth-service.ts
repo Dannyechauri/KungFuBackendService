@@ -49,7 +49,7 @@ export async function resolveSessionUser(pool: Pool, accountRole: AccountRole, a
   }
 
   const result = await pool.query<{ display_name: string; id_instructor: string | null }>(`
-    SELECT COALESCE(a.nombre, a.numero_matricula, 'Alumno') AS display_name,
+    SELECT COALESCE(a.nombre, 'Alumno') AS display_name,
            i.id_instructor::text AS id_instructor
     FROM alumnos a
     LEFT JOIN instructores i
