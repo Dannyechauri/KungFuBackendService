@@ -353,7 +353,19 @@ const eventSelect = `
          EXISTS (
            SELECT 1 FROM participaciones_serie ps
            WHERE ps.id_horario_recurrente = ca.id_horario_recurrente AND ps.id_alumno = $4
-         ) AS mi_serie
+         ) AS mi_serie,
+         -- Si la persona se ha apuntado alguna vez a esta serie (entera o a alguna fecha).
+         -- La web lo usa para preguntar «¿solo esta clase o toda la serie?» solo la primera vez.
+         (ca.id_horario_recurrente IS NOT NULL AND (
+           EXISTS (
+             SELECT 1 FROM participaciones_serie ps2
+             WHERE ps2.id_horario_recurrente = ca.id_horario_recurrente AND ps2.id_alumno = $4
+           ) OR EXISTS (
+             SELECT 1 FROM participaciones_evento pe2
+             JOIN cursos_agendados ca2 ON ca2.id_curso_agendado = pe2.id_curso_agendado
+             WHERE ca2.id_horario_recurrente = ca.id_horario_recurrente AND pe2.id_alumno = $4
+           )
+         )) AS serie_conocida
   FROM cursos_agendados ca
   JOIN cursos c ON c.id_curso = ca.id_curso
   JOIN instructores i ON i.id_instructor = ca.id_instructor
@@ -375,6 +387,7 @@ type EventRow = Record<string, unknown> & {
   participantes_instructores: number
   mi_rol: string | null
   mi_serie: boolean
+  serie_conocida: boolean
   creador_rol: string | null
   creador_id: string | null
 }
@@ -390,6 +403,7 @@ function presentEvent(row: EventRow, viewer: CalendarViewer) {
     asistentes: countVisible ? { alumnos: Number(students), instructores: Number(instructors) } : null,
     completo: limit !== null && Number(students) >= limit,
     mi_participacion: myRole ? { rol: myRole, serie: Boolean(mySeries) } : null,
+    serie_conocida: Boolean(row.serie_conocida),
     puede_modificar: ownsRecord(creatorRole, creatorId, viewer),
   }
 }
