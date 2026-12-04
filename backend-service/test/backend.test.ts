@@ -2467,6 +2467,45 @@ describe('agenda API', () => {
     expect(invalid.statusCode).toBe(400)
   })
 
+  it('tells whether the viewer has ever joined a series, to ask about the whole series only the first time', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie('student@test.invalid')
+    const rule = await app.inject({
+      method: 'POST',
+      url: '/api/calendar/recurring-rules',
+      headers: authHeaders(adminCookie),
+      payload: {
+        courseId: ids.habitualCourse, instructorId: ids.instructor, roomId: ids.secondRoom,
+        weekdays: [2], startTime: '06:00', endTime: '06:30', startsOn: '2097-03-01', endsOn: '2097-03-31',
+      },
+    })
+    expect(rule.statusCode).toBe(201)
+    const ruleId = Number(rule.json().rules[0].id_horario_recurrente)
+    const occurrences = async () => (await app.inject({
+      url: '/api/calendar/events?from=2097-03-01T00:00&to=2097-03-31T23:59', headers: authHeaders(studentCookie),
+    })).json().filter((event: { id_horario_recurrente: number | null }) => Number(event.id_horario_recurrente) === ruleId)
+    try {
+      const before = await occurrences()
+      expect(before.length).toBeGreaterThan(2)
+      expect(before.every((event: { serie_conocida: boolean }) => event.serie_conocida === false)).toBe(true)
+
+      const joined = await app.inject({
+        method: 'POST',
+        url: `/api/calendar/events/${before[1].id_curso_agendado}/participation`,
+        headers: authHeaders(studentCookie),
+        payload: { scope: 'occurrence', role: 'ALUMNO' },
+      })
+      expect(joined.statusCode).toBe(200)
+
+      const after = await occurrences()
+      expect(after.every((event: { serie_conocida: boolean }) => event.serie_conocida === true)).toBe(true)
+      // Solo se apuntó a esa fecha, no a la serie.
+      expect(after.find((event: { id_curso_agendado: number }) => event.id_curso_agendado === before[1].id_curso_agendado).mi_participacion).toEqual({ rol: 'ALUMNO', serie: false })
+    } finally {
+      await app.inject({ method: 'POST', url: `/api/calendar/recurring-rules/${ruleId}/cancel`, headers: authHeaders(adminCookie) })
+    }
+  })
+
   it('manages event participants, capacity, series sign-ups and attendee visibility', async () => {
     // El administrador ya agotó sus intentos de login en esta ventana; se reutiliza su última sesión.
     const adminCookie = latestAdminCookie
