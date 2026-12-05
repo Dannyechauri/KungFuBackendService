@@ -60,6 +60,10 @@ function withoutColumns(row: Row, hidden: ReadonlySet<string>): Row {
 }
 
 const progressInput = z.object({ percent: z.number().int().min(0).max(100) }).strict()
+const knownFormsInput = z.object({
+  formIds: z.array(z.union([z.string().regex(/^\d+$/u), z.number().int().positive()])).min(1).max(100),
+  learnedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).refine((value) => !Number.isNaN(Date.parse(value)) && new Date(value).toISOString().startsWith(value)),
+}).strict()
 const studentCommentInput = z.object({ comment: z.string().trim().min(1).max(4000) }).strict()
 
 function quoteIdentifier(value: string) {
@@ -853,6 +857,45 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       return { studentId: Number(studentId), formId: Number(formId), percent: Number(row.porcentaje), updatedOn: row.fecha_actualizacion }
     },
   )
+
+  // Formas que los alumnos han puesto al 100 % y aún no figuran como sabidas: las valida el admin.
+  app.get('/students/pending-validations', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const result = await pool.query<Row>(`
+      SELECT p.id_alumno::text, a.nombre AS alumno, p.id_forma::text, f.nombre AS forma,
+             f.id_estilo::text, e.nombre AS estilo,
+             to_char(p.fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
+      FROM alumno_forma_progreso p
+      JOIN alumnos a ON a.id_alumno = p.id_alumno AND a.activo
+      JOIN formas f ON f.id_forma = p.id_forma
+      JOIN estilos e ON e.id_estilo = f.id_estilo
+      WHERE p.porcentaje = 100
+        AND NOT EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = p.id_alumno AND af.id_forma = p.id_forma)
+      ORDER BY p.fecha_actualizacion, a.nombre, f.nombre
+    `)
+    return result.rows
+  })
+
+  // Registra una o varias formas como sabidas (validar una forma al 100 % o añadirlas desde el
+  // selector). Solo el admin; la base de datos borra el avance de esas formas al registrarlas.
+  app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/known-forms', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
+    const parsed = knownFormsInput.safeParse(request.body)
+    if (!parsed.success) throw new ApiError(400, 'Indica las formas (entre 1 y 100) y una fecha válida.')
+    const student = await pool.query('SELECT 1 FROM alumnos WHERE id_alumno::text = $1', [studentId])
+    if (!student.rowCount) throw new ApiError(404, 'No se encontró el alumno.')
+    const formIds = [...new Set(parsed.data.formIds.map(String))]
+    const existing = await pool.query<{ id_forma: string }>('SELECT id_forma::text FROM formas WHERE id_forma::text = ANY($1::text[])', [formIds])
+    if (existing.rowCount !== formIds.length) throw new ApiError(404, 'Alguna de las formas no existe.')
+    const result = await pool.query<{ id_forma: string }>(`
+      INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida)
+      SELECT $1::bigint, id_forma::bigint, $3::date FROM unnest($2::text[]) AS id_forma
+      ON CONFLICT DO NOTHING
+      RETURNING id_forma::text
+    `, [studentId, formIds, parsed.data.learnedOn])
+    return { added: result.rows.map((row) => row.id_forma), alreadyKnown: formIds.filter((id) => !result.rows.some((row) => row.id_forma === id)) }
+  })
 
   app.get<{ Params: { tableName: string } }>('/tables/:tableName/columns', readLimit, async (request) => {
     const { tableName } = request.params

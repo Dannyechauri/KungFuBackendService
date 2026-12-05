@@ -1197,6 +1197,55 @@ describe('auth and backwards-compatible database API', () => {
     await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [ids.student, pendingForm])
   })
 
+  it('lets only the admin list forms at 100 % and register known forms in bulk', async () => {
+    const forms = await pool.query<{ id_forma: number }>(`
+      INSERT INTO formas (id_estilo, nombre) VALUES ($1, 'Forma para validar'), ($1, 'Forma extra uno'), ($1, 'Forma extra dos')
+      RETURNING id_forma
+    `, [ids.style])
+    const [toValidate, extraOne, extraTwo] = forms.rows.map((row) => String(row.id_forma))
+    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE)`, [ids.grade, toValidate])
+    await pool.query(`INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje) VALUES ($1, $2, 100)`, [ids.student, toValidate])
+
+    const { cookie: adminCookie } = await login('admin@test.invalid')
+    const { cookie: instructorCookie } = await login('instructor2@test.invalid')
+    const { cookie: studentCookie } = await login('student@test.invalid')
+    const pending = (cookie?: string) => app.inject({ url: '/api/database/students/pending-validations', headers: cookie ? authHeaders(cookie) : {} })
+    const register = (cookie: string, payload: unknown) => app.inject({
+      method: 'POST', url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(cookie), payload: payload as object,
+    })
+
+    expect((await pending()).statusCode).toBe(401)
+    expect((await pending(instructorCookie)).statusCode).toBe(403)
+    expect((await pending(studentCookie)).statusCode).toBe(403)
+    const listed = await pending(adminCookie)
+    expect(listed.statusCode).toBe(200)
+    expect(listed.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id_alumno: String(ids.student), id_forma: toValidate, forma: 'Forma para validar', estilo: 'Estilo test' }),
+    ]))
+
+    expect((await register(instructorCookie, { formIds: [toValidate], learnedOn: '2091-05-01' })).statusCode).toBe(403)
+    expect((await register(studentCookie, { formIds: [toValidate], learnedOn: '2091-05-01' })).statusCode).toBe(403)
+    expect((await register(adminCookie, { formIds: [], learnedOn: '2091-05-01' })).statusCode).toBe(400)
+    expect((await register(adminCookie, { formIds: [toValidate], learnedOn: '2091-02-31' })).statusCode).toBe(400)
+    expect((await register(adminCookie, { formIds: ['999999999'], learnedOn: '2091-05-01' })).statusCode).toBe(404)
+
+    const validated = await register(adminCookie, { formIds: [toValidate], learnedOn: '2091-05-01' })
+    expect(validated.statusCode).toBe(200)
+    expect(validated.json()).toEqual({ added: [toValidate], alreadyKnown: [] })
+    // Validada: deja de estar pendiente y su avance desaparece.
+    expect((await pending(adminCookie)).json().some((row: { id_forma: string }) => row.id_forma === toValidate)).toBe(false)
+    expect((await pool.query('SELECT count(*) FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [ids.student, toValidate])).rows[0].count).toBe('0')
+
+    // Varias de una vez; las que ya sabía no se duplican.
+    const bulk = await register(adminCookie, { formIds: [extraOne, extraTwo, toValidate], learnedOn: '2091-05-02' })
+    expect(bulk.json()).toEqual({ added: expect.arrayContaining([extraOne, extraTwo]), alreadyKnown: [toValidate] })
+    const known = (await app.inject({ url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(adminCookie) })).json()
+    expect(known.filter((row: { id_forma: string }) => [toValidate, extraOne, extraTwo].includes(row.id_forma))).toHaveLength(3)
+
+    await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [ids.student, [toValidate, extraOne, extraTwo]])
+    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, toValidate])
+  })
+
   it('changes only the authenticated account password after checking the current password', async () => {
     const { cookie: studentCookie } = await login('student@test.invalid')
     const { cookie: secondStudentCookie } = await login('student@test.invalid')
