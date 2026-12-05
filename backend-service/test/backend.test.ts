@@ -1197,53 +1197,60 @@ describe('auth and backwards-compatible database API', () => {
     await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [ids.student, pendingForm])
   })
 
-  it('lets only the admin list forms at 100 % and register known forms in bulk', async () => {
+  it('lists students ready for exam (admin, instructors and the student) and lets only the admin register known forms in bulk', async () => {
     const forms = await pool.query<{ id_forma: number }>(`
-      INSERT INTO formas (id_estilo, nombre) VALUES ($1, 'Forma para validar'), ($1, 'Forma extra uno'), ($1, 'Forma extra dos')
+      INSERT INTO formas (id_estilo, nombre) VALUES ($1, 'Forma de examen'), ($1, 'Forma extra uno'), ($1, 'Forma extra dos')
       RETURNING id_forma
     `, [ids.style])
-    const [toValidate, extraOne, extraTwo] = forms.rows.map((row) => String(row.id_forma))
-    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE)`, [ids.grade, toValidate])
-    await pool.query(`INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje) VALUES ($1, $2, 100)`, [ids.student, toValidate])
+    const [examForm, extraOne, extraTwo] = forms.rows.map((row) => String(row.id_forma)) as [string, string, string]
+    const nextGrade = await pool.query<{ id_grado: number }>(`
+      INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo) VALUES ('Test siguiente', 102, 'Negro', $1) RETURNING id_grado
+    `, [ids.style])
+    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE)`, [ids.grade, examForm])
 
     const { cookie: adminCookie } = await login('admin@test.invalid')
     const { cookie: instructorCookie } = await login('instructor2@test.invalid')
     const { cookie: studentCookie } = await login('student@test.invalid')
-    const pending = (cookie?: string) => app.inject({ url: '/api/database/students/pending-validations', headers: cookie ? authHeaders(cookie) : {} })
+    const ready = (cookie?: string) => app.inject({ url: '/api/database/students/exam-ready', headers: cookie ? authHeaders(cookie) : {} })
+    const mine = () => app.inject({ url: '/api/me/exam', headers: authHeaders(studentCookie) })
+    const isListed = async (cookie?: string) => (await ready(cookie)).json().some((row: { id_alumno: string }) => row.id_alumno === String(ids.student))
     const register = (cookie: string, payload: unknown) => app.inject({
       method: 'POST', url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(cookie), payload: payload as object,
     })
 
-    expect((await pending()).statusCode).toBe(401)
-    expect((await pending(instructorCookie)).statusCode).toBe(403)
-    expect((await pending(studentCookie)).statusCode).toBe(403)
-    const listed = await pending(adminCookie)
-    expect(listed.statusCode).toBe(200)
-    expect(listed.json()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id_alumno: String(ids.student), id_forma: toValidate, forma: 'Forma para validar', estilo: 'Estilo test' }),
-    ]))
+    expect((await ready()).statusCode).toBe(401)
+    expect((await ready(studentCookie)).statusCode).toBe(403)
+    // Con la forma obligatoria a medias, todavía no está listo.
+    await pool.query(`INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje) VALUES ($1, $2, 75)`, [ids.student, examForm])
+    expect(await isListed(adminCookie)).toBe(false)
+    expect((await mine()).json()).toEqual({ nextGrade: null })
 
-    expect((await register(instructorCookie, { formIds: [toValidate], learnedOn: '2091-05-01' })).statusCode).toBe(403)
-    expect((await register(studentCookie, { formIds: [toValidate], learnedOn: '2091-05-01' })).statusCode).toBe(403)
+    await pool.query(`UPDATE alumno_forma_progreso SET porcentaje = 100 WHERE id_alumno = $1 AND id_forma = $2`, [ids.student, examForm])
+    expect(await isListed(instructorCookie)).toBe(true)
+    expect((await ready(adminCookie)).json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id_alumno: String(ids.student), grado: 'Test cintura', id_grado_siguiente: String(nextGrade.rows[0]!.id_grado), grado_siguiente: 'Test siguiente' }),
+    ]))
+    expect((await mine()).json()).toEqual({ nextGrade: 'Test siguiente' })
+
+    expect((await register(instructorCookie, { formIds: [examForm], learnedOn: '2091-05-01' })).statusCode).toBe(403)
+    expect((await register(studentCookie, { formIds: [examForm], learnedOn: '2091-05-01' })).statusCode).toBe(403)
     expect((await register(adminCookie, { formIds: [], learnedOn: '2091-05-01' })).statusCode).toBe(400)
-    expect((await register(adminCookie, { formIds: [toValidate], learnedOn: '2091-02-31' })).statusCode).toBe(400)
+    expect((await register(adminCookie, { formIds: [examForm], learnedOn: '2091-02-31' })).statusCode).toBe(400)
     expect((await register(adminCookie, { formIds: ['999999999'], learnedOn: '2091-05-01' })).statusCode).toBe(404)
 
-    const validated = await register(adminCookie, { formIds: [toValidate], learnedOn: '2091-05-01' })
-    expect(validated.statusCode).toBe(200)
-    expect(validated.json()).toEqual({ added: [toValidate], alreadyKnown: [] })
-    // Validada: deja de estar pendiente y su avance desaparece.
-    expect((await pending(adminCookie)).json().some((row: { id_forma: string }) => row.id_forma === toValidate)).toBe(false)
-    expect((await pool.query('SELECT count(*) FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [ids.student, toValidate])).rows[0].count).toBe('0')
+    // Sabida también cuenta: sigue listo, y su avance desaparece.
+    const added = await register(adminCookie, { formIds: [examForm], learnedOn: '2091-05-01' })
+    expect(added.json()).toEqual({ added: [examForm], alreadyKnown: [] })
+    expect(await isListed(adminCookie)).toBe(true)
+    expect((await pool.query('SELECT count(*) FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [ids.student, examForm])).rows[0].count).toBe('0')
 
     // Varias de una vez; las que ya sabía no se duplican.
-    const bulk = await register(adminCookie, { formIds: [extraOne, extraTwo, toValidate], learnedOn: '2091-05-02' })
-    expect(bulk.json()).toEqual({ added: expect.arrayContaining([extraOne, extraTwo]), alreadyKnown: [toValidate] })
-    const known = (await app.inject({ url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(adminCookie) })).json()
-    expect(known.filter((row: { id_forma: string }) => [toValidate, extraOne, extraTwo].includes(row.id_forma))).toHaveLength(3)
+    const bulk = await register(adminCookie, { formIds: [extraOne, extraTwo, examForm], learnedOn: '2091-05-02' })
+    expect(bulk.json()).toEqual({ added: expect.arrayContaining([extraOne, extraTwo]), alreadyKnown: [examForm] })
 
-    await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [ids.student, [toValidate, extraOne, extraTwo]])
-    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, toValidate])
+    await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [ids.student, [examForm, extraOne, extraTwo]])
+    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, examForm])
+    await pool.query('DELETE FROM grados WHERE id_grado = $1', [nextGrade.rows[0]!.id_grado])
   })
 
   it('changes only the authenticated account password after checking the current password', async () => {
