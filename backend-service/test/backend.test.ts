@@ -208,6 +208,31 @@ describe('auth and backwards-compatible database API', () => {
     expect(afterLogout.statusCode).toBe(401)
   })
 
+  it('keeps the session one month in the browser and three months in the installed app', async () => {
+    const day = 24 * 60 * 60
+    const sessionFor = async (installedApp: boolean, ip: string) => {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        remoteAddress: ip,
+        payload: { email: 'student@test.invalid', password: 'test-password-123', installedApp },
+      })
+      expect(response.statusCode).toBe(200)
+      const cookie = response.headers['set-cookie']?.toString() ?? ''
+      const days = Number(/Max-Age=(\d+)/u.exec(cookie)?.[1]) / day
+      const me = await app.inject({ url: '/api/auth/me', headers: { cookie: cookie.split(';')[0]! } })
+      expect(me.statusCode).toBe(200)
+      return days
+    }
+    expect(await sessionFor(false, '198.51.100.31')).toBe(30)
+    expect(await sessionFor(true, '198.51.100.32')).toBe(90)
+    const stored = await pool.query<{ days: number }>(`
+      SELECT round(EXTRACT(EPOCH FROM (max(expires_at) - NOW())) / 86400)::int AS days
+      FROM api_sessions WHERE role = 'USER'
+    `)
+    expect(stored.rows[0]!.days).toBe(90)
+  })
+
   it('distinguishes instructor and student roles at login', async () => {
     const teacher = await login('instructor@test.invalid')
     const student = await login('student@test.invalid')
@@ -226,13 +251,13 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(adminCookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Toggle Ñandú', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'toggle@test.invalid' },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Toggle Ñandú', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'toggle@test.invalid' },
     })
     expect(created.statusCode).toBe(200)
     expect(created.json()).not.toHaveProperty('password_hash')
     const studentId = Number(created.json().id_alumno)
 
-    const { response, cookie } = await login('toggle@test.invalid', 'togglenandu')
+    const { response, cookie } = await login('toggle@test.invalid', 'test-password-123')
     expect(response.json()).toMatchObject({ role: 'USER', instructorId: null })
 
     const promoted = await app.inject({
@@ -247,7 +272,7 @@ describe('auth and backwards-compatible database API', () => {
     const linked = await pool.query('SELECT id_instructor, nombre, activo FROM instructores WHERE id_alumno = $1', [studentId])
     expect(linked.rows[0]).toMatchObject({ nombre: 'Toggle Ñandú', activo: true })
     expect(Number(me.json().instructorId)).toBe(Number(linked.rows[0].id_instructor))
-    expect((await login('toggle@test.invalid', 'togglenandu')).response.statusCode).toBe(200)
+    expect((await login('toggle@test.invalid', 'test-password-123')).response.statusCode).toBe(200)
 
     const demoted = await app.inject({
       method: 'PUT',
@@ -267,7 +292,7 @@ describe('auth and backwards-compatible database API', () => {
       payload: { activo: false },
     })
     expect((await app.inject({ url: '/api/auth/me', headers: authHeaders(cookie) })).statusCode).toBe(401)
-    expect((await login('toggle@test.invalid', 'togglenandu')).response.statusCode).toBe(401)
+    expect((await login('toggle@test.invalid', 'test-password-123')).response.statusCode).toBe(401)
   })
 
   it('lets only the admin change student passwords', async () => {
@@ -276,10 +301,20 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(adminCookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'José Pérez', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'pwd@test.invalid' },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'José Pérez', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'pwd@test.invalid' },
     })
     const studentId = created.json().id_alumno
-    expect((await login('pwd@test.invalid', 'joseperez')).response.statusCode).toBe(200)
+    // La contraseña ya no es el nombre: es la que se indica al dar de alta, y sin ella no hay alta.
+    expect((await login('pwd@test.invalid', 'joseperez')).response.statusCode).toBe(401)
+    expect((await login('pwd@test.invalid', 'test-password-123')).response.statusCode).toBe(200)
+    const withoutPassword = await app.inject({
+      method: 'POST',
+      url: '/api/database/tables/alumnos/rows',
+      headers: authHeaders(adminCookie),
+      payload: { fecha_ingreso: '2092-01-01', nombre: 'Sin Clave', correo_electronico: 'sinclave@test.invalid' },
+    })
+    expect(withoutPassword.statusCode).toBe(400)
+    expect(withoutPassword.json().message).toBe('Indica una contraseña inicial para el alumno.')
 
     const tooShort = await app.inject({
       method: 'PUT',
@@ -296,7 +331,7 @@ describe('auth and backwards-compatible database API', () => {
       payload: { password_hash: 'nueva-clave-1' },
     })
     expect(changed.statusCode).toBe(200)
-    expect((await login('pwd@test.invalid', 'joseperez')).response.statusCode).toBe(401)
+    expect((await login('pwd@test.invalid', 'test-password-123')).response.statusCode).toBe(401)
     expect((await login('pwd@test.invalid', 'nueva-clave-1')).response.statusCode).toBe(200)
 
     const { cookie: instructorCookie } = await login('instructor@test.invalid')
@@ -688,7 +723,7 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2093-02-30', activo: true, nombre: 'Fecha imposible', id_grado: ids.grade, id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2093-02-30', activo: true, nombre: 'Fecha imposible', id_grado: ids.grade, id_estilo_principal: ids.style },
     })
     expect(course.statusCode).toBe(400)
   })
@@ -702,7 +737,7 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: code, ...extra },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: code, ...extra },
     })
     // Estilo y grado son opcionales al crear el alumno.
     const bare = await createStudent('TEST-BARE', {})
@@ -811,7 +846,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Instructor asignado', es_instructor: true, id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Instructor asignado', es_instructor: true, id_estilo_principal: ids.style },
     })
     expect(created.statusCode).toBe(200)
     const studentId = created.json().id_alumno
@@ -890,7 +925,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Instructor participante', es_instructor: true },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Instructor participante', es_instructor: true },
     })
     expect(created.statusCode).toBe(200)
     const studentId = created.json().id_alumno
@@ -916,7 +951,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Instructor para borrar', es_instructor: true, id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Instructor para borrar', es_instructor: true, id_estilo_principal: ids.style },
     })
     expect(created.statusCode).toBe(200)
     const studentId = created.json().id_alumno
@@ -998,7 +1033,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Testigo para borrar', id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Testigo para borrar', id_estilo_principal: ids.style },
     })
     expect(created.statusCode).toBe(200)
     const witnessId = created.json().id_alumno
@@ -2872,6 +2907,7 @@ describe('student forms on grade changes', () => {
         id_grado: middleGrade.id_grado,
         id_estilo_principal: ids.style,
         correo_electronico: `manual-${suffix}@test.invalid`,
+        password_hash: 'test-password-123',
       },
     })
     expect(created.statusCode).toBe(200)
