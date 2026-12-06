@@ -429,6 +429,37 @@ describe('auth and backwards-compatible database API', () => {
     }
   })
 
+  it('counts requests per signed-in person, not per shared network', async () => {
+    // Cuentas propias: agotar el cupo de las compartidas afectaría a las pruebas siguientes.
+    const hash = await bcrypt.hash('test-password-123', 4)
+    for (const email of ['cupo.uno@test.invalid', 'cupo.dos@test.invalid']) {
+      await pool.query(`
+        INSERT INTO alumnos (fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+        SELECT CURRENT_DATE, TRUE, id_grado, id_estilo_principal, $1, $2, 'Cupo test'
+        FROM alumnos WHERE correo_electronico = 'student@test.invalid'
+      `, [email, hash])
+    }
+    const { cookie: student } = await login('cupo.uno@test.invalid')
+    const { cookie: neighbour } = await login('cupo.dos@test.invalid')
+    // Todos desde la misma IP, como una familia detrás del mismo router.
+    const sameNetwork = '203.0.113.77'
+    const participation = (cookie: string | undefined, method: 'POST' | 'DELETE') => app.inject({
+      method,
+      url: '/api/calendar/events/999999999/participation',
+      remoteAddress: sameNetwork,
+      headers: authHeaders(cookie),
+      ...(method === 'POST' ? { payload: {} } : {}),
+    })
+
+    // Apuntarse (y, aparte, «No puedo ir») tiene un cupo de 30 por minuto y persona.
+    for (let i = 0; i < 30; i += 1) expect((await participation(student, 'POST')).statusCode).not.toBe(429)
+    expect((await participation(student, 'POST')).statusCode).toBe(429)
+    // La otra persona de la misma red sigue con su cupo entero.
+    expect((await participation(neighbour, 'POST')).statusCode).not.toBe(429)
+    // Y quien entra sin sesión desde esa red tampoco queda bloqueado.
+    expect((await app.inject({ url: '/api/auth/me', remoteAddress: sameNetwork })).statusCode).not.toBe(429)
+  })
+
   it('accepts a password typed with surrounding spaces, as it was stored trimmed', async () => {
     const { response } = await login('student@test.invalid', '  test-password-123 ')
     expect(response.statusCode).toBe(200)

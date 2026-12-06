@@ -32,7 +32,7 @@ Crea un servicio PostgreSQL y un servicio Node conectado al repositorio, con **R
 - `SESSION_KEY` como secreto hexadecimal aleatorio de 32 bytes (64 caracteres). Puedes generarlo con `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`.
 - `CORS_ORIGINS` con el origen exacto del frontend, por ejemplo `https://mi-frontend.up.railway.app`.
 
-Los límites de peticiones e intentos de login van por IP del visitante. En Railway el backend la toma de la cabecera `X-Real-IP` que pone el proxy de entrada (se activa sola porque Railway define `RAILWAY_ENVIRONMENT`); la web la reenvía sin cambios en su proxy `/api`. Detrás de otro proxy, indica la cabecera con `CLIENT_IP_HEADER` o las IPs de confianza para `X-Forwarded-For` con `TRUSTED_PROXIES`.
+Con sesión iniciada, el límite de peticiones cuenta por persona (aunque varias compartan red o router); sin sesión, y en los intentos de login (IP + correo), por IP del visitante. En Railway el backend la toma de la cabecera `X-Real-IP` que pone el proxy de entrada (se activa sola porque Railway define `RAILWAY_ENVIRONMENT`); la web la reenvía sin cambios en su proxy `/api`. Detrás de otro proxy, indica la cabecera con `CLIENT_IP_HEADER` o las IPs de confianza para `X-Forwarded-For` con `TRUSTED_PROXIES`.
 
 El backend escucha en `0.0.0.0`. En producción, si no hay `DATABASE_URL`, configura un `DB_HOST` remoto explícito: se rechaza la configuración local para evitar que el servicio intente conectarse a `localhost`. Después del despliegue, genera un dominio público y comprueba `https://<dominio>/api/database/health`. Para crear el primer administrador, ejecuta `npm run admin:create` con las variables de producción disponibles.
 
