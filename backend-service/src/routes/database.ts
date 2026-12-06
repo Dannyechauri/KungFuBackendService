@@ -689,7 +689,7 @@ function defaultEndAt(value: string) {
   return `${wallClock.toISOString().slice(0, 19)}`
 }
 
-const readLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }
+const readLimit = { config: { rateLimit: { max: 150, timeWindow: '1 minute' } } }
 const writeLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }
 
 export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (app, { pool }) => {

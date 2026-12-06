@@ -35,10 +35,18 @@ export async function createApp({ pool, runMigrations = config.nodeEnv !== 'prod
     bodyLimit: 1_048_576,
   })
 
+  // Cupo por persona: con sesión cuenta el usuario (aunque cambie de dispositivo
+  // o comparta red con otros); sin sesión, la IP. Va en preHandler para que la
+  // sesión ya esté resuelta (los hooks de ruta corren tras los de la app).
   await app.register(rateLimit, {
     max: 300,
     timeWindow: '1 minute',
-    keyGenerator: (request) => clientIp(request),
+    hook: 'preHandler',
+    keyGenerator: (request) => {
+      const user = request.currentUser
+      if (user) return `${user.role === Roles.ADMIN ? 'admin' : 'alumno'}:${user.userId}`
+      return `ip:${clientIp(request)}`
+    },
   })
 
   await app.register(cors, {
