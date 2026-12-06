@@ -1280,7 +1280,7 @@ describe('auth and backwards-compatible database API', () => {
     const ready = (cookie?: string) => app.inject({ url: '/api/database/students/exam-ready', headers: cookie ? authHeaders(cookie) : {} })
     const mine = () => app.inject({ url: '/api/me/exam', headers: authHeaders(studentCookie) })
     const isListed = async (cookie?: string) => (await ready(cookie)).json().some((row: { id_alumno: string }) => row.id_alumno === String(ids.student))
-    const register = (cookie: string, payload: unknown) => app.inject({
+    const register = (cookie: string | undefined, payload: unknown) => app.inject({
       method: 'POST', url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(cookie), payload: payload as object,
     })
 
@@ -2862,6 +2862,9 @@ describe('agenda API', () => {
 describe('student forms on grade changes', () => {
   it('adds prior mandatory forms on assignment and preserves forms manually removed by instructors', async () => {
     const suffix = randomUUID().slice(0, 8)
+    // Estilo propio: las formas obligatorias de los grados de otras pruebas no deben contar aquí.
+    const ownStyle = await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo formas ${suffix}`])
+    const styleId = ownStyle.rows[0]!.id_estilo
     const maximumOrder = await pool.query<{ next_order: number }>(
       'SELECT COALESCE(MAX(orden_grado), 0) + 1 AS next_order FROM grados',
     )
@@ -2875,7 +2878,7 @@ describe('student forms on grade changes', () => {
       `Auto medio ${suffix}`, firstOrder + 1,
       `Auto superior ${suffix}`, firstOrder + 2,
       `Auto avanzado ${suffix}`, firstOrder + 3,
-      ids.style,
+      styleId,
     ])
     const lowerGrade = grades.rows.find((grade) => grade.orden_grado === firstOrder)!
     const middleGrade = grades.rows.find((grade) => grade.orden_grado === firstOrder + 1)!
@@ -2885,7 +2888,7 @@ describe('student forms on grade changes', () => {
       INSERT INTO formas (id_estilo, nombre)
       VALUES ($1, $2), ($1, $3), ($1, $4), ($1, $5), ($1, $6)
       RETURNING id_forma, nombre
-    `, [ids.style, `Forma inferior ${suffix}`, `Forma opcional ${suffix}`, `Forma media ${suffix}`, `Forma superior ${suffix}`, `Forma avanzada ${suffix}`])
+    `, [styleId, `Forma inferior ${suffix}`, `Forma opcional ${suffix}`, `Forma media ${suffix}`, `Forma superior ${suffix}`, `Forma avanzada ${suffix}`])
     const lowerForm = Number(forms.rows.find((form) => form.nombre === `Forma inferior ${suffix}`)!.id_forma)
     const optionalForm = Number(forms.rows.find((form) => form.nombre === `Forma opcional ${suffix}`)!.id_forma)
     const middleForm = Number(forms.rows.find((form) => form.nombre === `Forma media ${suffix}`)!.id_forma)
@@ -2905,7 +2908,7 @@ describe('student forms on grade changes', () => {
         fecha_ingreso: '2092-01-01',
         nombre: `Alumno manual ${suffix}`,
         id_grado: middleGrade.id_grado,
-        id_estilo_principal: ids.style,
+        id_estilo_principal: styleId,
         correo_electronico: `manual-${suffix}@test.invalid`,
         password_hash: 'test-password-123',
       },
@@ -3105,7 +3108,9 @@ describe('database migration runner', () => {
 
       await legacyPool.query('DROP TRIGGER trg_alumnos_correo_instructor ON alumnos')
       await legacyPool.query('ALTER TABLE instructores ALTER COLUMN id_alumno DROP NOT NULL')
-      await legacyPool.query('DELETE FROM node_schema_history WHERE version IN (43, 44)')
+      // Simula una base anterior a V43/V44: entonces aún tenía el número de matrícula, que quitó V46.
+      await legacyPool.query('ALTER TABLE alumnos ADD COLUMN numero_matricula VARCHAR(20) UNIQUE')
+      await legacyPool.query('DELETE FROM node_schema_history WHERE version IN (43, 44, 46)')
       const orphan = await legacyPool.query<{ id_instructor: string }>(`
         INSERT INTO instructores (nombre, activo) VALUES ('Instructor sin cuenta', TRUE) RETURNING id_instructor::text
       `)
@@ -3117,7 +3122,7 @@ describe('database migration runner', () => {
       const studentId = (await legacyPool.query<{ id_alumno: string }>('SELECT id_alumno::text FROM instructores WHERE id_instructor = $1', [instructor.rows[0]!.id_instructor])).rows[0]!.id_alumno
       await legacyPool.query("INSERT INTO participaciones_evento (id_alumno, id_curso_agendado, rol) VALUES ($1, $2, 'ALUMNO')", [studentId, hidden.rows[0]!.id_curso_agendado])
       const corrected = await migrateDatabase(legacyPool)
-      expect(corrected.migrationsExecuted).toBe(2)
+      expect(corrected.migrationsExecuted).toBe(3)
       expect((await legacyPool.query('SELECT 1 FROM cursos_agendados WHERE id_curso_agendado = $1', [hidden.rows[0]!.id_curso_agendado])).rowCount).toBe(0)
       const linked = await legacyPool.query(`
         SELECT a.es_instructor, a.correo_electronico, a.password_hash
