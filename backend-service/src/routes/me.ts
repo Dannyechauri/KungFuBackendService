@@ -31,6 +31,18 @@ function requireStudentId(request: Parameters<typeof requireUser>[0]) {
 
 /** Ficha propia de alumnos e instructores; siempre se resuelve desde la sesión, nunca por parámetro. */
 export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool }) => {
+  async function isWushu(studentId: number) {
+    const result = await pool.query<{ es_wushu: boolean }>('SELECT es_wushu FROM alumnos WHERE id_alumno = $1', [studentId])
+    return result.rows[0]?.es_wushu ?? false
+  }
+
+  // El currículum marcial (cinturón, formas, avance y optativas) solo es para usuarios wushu.
+  async function requireWushuStudentId(request: Parameters<typeof requireUser>[0]) {
+    const studentId = requireStudentId(request)
+    if (!await isWushu(studentId)) throw new ApiError(403, 'El currículum marcial es solo para usuarios de wushu.')
+    return studentId
+  }
+
   app.put<{ Body: unknown }>('/password', writeLimit, async (request) => {
     const user = requireUser(request)
     const parsed = passwordInput.safeParse(request.body ?? {})
@@ -74,6 +86,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
   /** Si el alumno tiene todas las formas obligatorias de su grado para el examen: el grado al que optaría. */
   app.get('/exam', readLimit, async (request) => {
     const studentId = requireStudentId(request)
+    if (!await isWushu(studentId)) return { nextGrade: null }
     const [ready] = await listExamReady(pool, studentId)
     return { nextGrade: ready?.grado_siguiente ?? null }
   })
@@ -149,6 +162,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       fecha_ingreso: string
       activo: boolean
       es_instructor: boolean
+      es_wushu: boolean
       id_grado: string | null
       grado_nombre: string | null
       color_cinturon: string | null
@@ -162,7 +176,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       SELECT a.id_alumno::text, a.nombre, a.correo_electronico,
              to_char(a.fecha_nacimiento, 'YYYY-MM-DD') AS fecha_nacimiento,
              to_char(a.fecha_ingreso, 'YYYY-MM-DD') AS fecha_ingreso,
-             a.activo, a.es_instructor,
+             a.activo, a.es_instructor, a.es_wushu,
              g.id_grado::text, g.nombre AS grado_nombre, g.color_cinturon, g.orden_grado, g.formas_requeridas,
              sp.id_estilo::text AS id_estilo_principal, sp.nombre AS estilo_principal,
              sg.id_estilo::text AS id_estilo_grado, sg.nombre AS estilo_grado
@@ -243,11 +257,13 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         joinedOn: student.fecha_ingreso,
         active: student.activo,
         isInstructor: student.es_instructor,
+        wushu: student.es_wushu,
         mainStyle: student.id_estilo_principal
           ? { id: Number(student.id_estilo_principal), name: student.estilo_principal! }
           : null,
       },
-      grade: student.id_grado
+      // A un usuario no wushu no se le envía el currículum marcial (se conserva en la base de datos).
+      grade: student.es_wushu && student.id_grado
         ? {
           id: Number(student.id_grado),
           name: student.grado_nombre!,
@@ -259,14 +275,14 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
             : null,
         }
         : null,
-      knownForms: knownForms.rows.map((form) => ({
+      knownForms: (student.es_wushu ? knownForms.rows : []).map((form) => ({
         id: Number(form.id_forma),
         name: form.nombre,
         description: form.descripcion,
         style: form.estilo,
         learnedOn: form.fecha_aprendida,
       })),
-      gradeForms: gradeForms.rows.map((form) => ({
+      gradeForms: (student.es_wushu ? gradeForms.rows : []).map((form) => ({
         id: Number(form.id_forma),
         name: form.nombre,
         description: form.descripcion,
@@ -290,6 +306,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
 
   app.get('/promotions', readLimit, async (request) => {
     const studentId = requireStudentId(request)
+    if (!await isWushu(studentId)) return []
     const result = await pool.query(`
       SELECT id_aviso::text, grado_anterior, grado_nuevo,
              to_char(fecha_creacion AT TIME ZONE 'Europe/Madrid', 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion
@@ -321,7 +338,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
 
   // El alumno marca una forma de su grado como "aprendiendo" y su avance; la forma sabida la registra la administración.
   app.put<{ Params: { formId: string }; Body: unknown }>('/forms/:formId/progress', writeLimit, async (request) => {
-    const studentId = requireStudentId(request)
+    const studentId = await requireWushuStudentId(request)
     const id = parseFormId(request.params.formId)
     const parsed = progressInput.safeParse(request.body ?? {})
     if (!parsed.success) throw new ApiError(400, 'El avance debe ser un número entero entre 0 y 100.')
@@ -353,7 +370,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
   })
 
   app.delete<{ Params: { formId: string } }>('/forms/:formId/progress', writeLimit, async (request) => {
-    const studentId = requireStudentId(request)
+    const studentId = await requireWushuStudentId(request)
     const id = parseFormId(request.params.formId)
     const result = await pool.query('DELETE FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [studentId, id])
     if (!result.rowCount) throw new ApiError(404, 'No estabas aprendiendo esa forma.')
@@ -364,16 +381,16 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
   // cinturones superados para reconstruir el currículum. El hueco queda bloqueado hasta que el admin
   // acepte o rechace; el alumno no puede cancelar ni cambiar una petición.
   app.get('/electives', readLimit, async (request) => {
-    return listElectiveSlots(pool, requireStudentId(request))
+    return listElectiveSlots(pool, await requireWushuStudentId(request))
   })
 
   app.get<{ Querystring: { gradeId?: string } }>('/electives/candidates', readLimit, async (request) => {
-    const studentId = requireStudentId(request)
+    const studentId = await requireWushuStudentId(request)
     return listElectiveCandidates(pool, studentId, parseFormId(request.query.gradeId ?? ''))
   })
 
   app.post<{ Body: unknown }>('/electives', writeLimit, async (request, reply) => {
-    const studentId = requireStudentId(request)
+    const studentId = await requireWushuStudentId(request)
     const parsed = electiveInput.safeParse(request.body ?? {})
     if (!parsed.success) throw new ApiError(400, 'Indica el cinturón y la forma.')
     const created = await requestElective(pool, studentId, parsed.data.gradeId, parsed.data.formId)
