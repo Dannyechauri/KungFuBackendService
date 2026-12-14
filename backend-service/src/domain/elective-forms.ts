@@ -1,0 +1,249 @@
+import type { Pool } from 'pg'
+
+import { ApiError } from '../errors.js'
+
+export type ElectiveStatus = 'PENDIENTE' | 'APROBADA'
+
+export type ElectiveSlot = {
+  gradeId: number
+  name: string
+  beltColor: string
+  order: number
+  current: boolean
+  /** Número de optativas que pide el cinturón. */
+  required: number
+  electives: {
+    formId: number
+    name: string
+    style: string
+    status: ElectiveStatus
+    known: boolean
+    requestedOn: string
+    reviewedOn: string | null
+  }[]
+}
+
+export type ElectiveCandidate = { formId: number; name: string; style: string; known: boolean }
+
+export type PendingElectiveRequest = {
+  studentId: number
+  student: string
+  gradeId: number
+  grade: string
+  formId: number
+  form: string
+  style: string
+  requestedOn: string
+}
+
+// Las reglas viven en la base de datos (V50); aquí solo se traducen sus avisos a respuestas HTTP.
+function translateRuleError(error: unknown): never {
+  const code = (error as { code?: string }).code
+  if (code === 'WU001' || code === 'WU002' || code === 'WU003') throw new ApiError(409, (error as Error).message)
+  if (code === '23505') throw new ApiError(409, 'Esa forma ya es optativa en otro cinturón de este alumno.')
+  throw error
+}
+
+async function requireStudent(pool: Pool, studentId: number) {
+  const result = await pool.query<{ orden_grado: number | null; id_estilo: string | null }>(`
+    SELECT g.orden_grado, g.id_estilo::text
+    FROM alumnos a
+    LEFT JOIN grados g ON g.id_grado = a.id_grado
+    WHERE a.id_alumno = $1
+  `, [studentId])
+  const student = result.rows[0]
+  if (!student) throw new ApiError(404, 'No se encontró el alumno.')
+  return student
+}
+
+/** Cinturones del alumno (los superados y el actual, de su estilo) con sus optativas. */
+export async function listElectiveSlots(pool: Pool, studentId: number): Promise<ElectiveSlot[]> {
+  await requireStudent(pool, studentId)
+  const grades = await pool.query<{
+    id_grado: string
+    nombre: string
+    color_cinturon: string
+    orden_grado: number
+    actual: boolean
+    formas_optativas: number
+  }>(`
+    SELECT g.id_grado::text, g.nombre, g.color_cinturon, g.orden_grado,
+           g.id_grado = a.id_grado AS actual, g.formas_optativas
+    FROM alumnos a
+    JOIN grados actual ON actual.id_grado = a.id_grado
+    JOIN grados g ON g.id_estilo = actual.id_estilo AND g.orden_grado <= actual.orden_grado
+    WHERE a.id_alumno = $1
+    ORDER BY g.orden_grado
+  `, [studentId])
+  const electives = await pool.query<{
+    id_grado: string
+    id_forma: string
+    nombre: string
+    estilo: string
+    estado: ElectiveStatus
+    sabida: boolean
+    fecha_solicitud: string
+    fecha_revision: string | null
+  }>(`
+    SELECT o.id_grado::text, o.id_forma::text, f.nombre, e.nombre AS estilo, o.estado,
+           EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = o.id_alumno AND af.id_forma = o.id_forma) AS sabida,
+           to_char(o.fecha_solicitud AT TIME ZONE 'Europe/Madrid', 'YYYY-MM-DD') AS fecha_solicitud,
+           to_char(o.fecha_revision AT TIME ZONE 'Europe/Madrid', 'YYYY-MM-DD') AS fecha_revision
+    FROM alumno_forma_optativa o
+    JOIN formas f ON f.id_forma = o.id_forma
+    JOIN estilos e ON e.id_estilo = f.id_estilo
+    WHERE o.id_alumno = $1
+    ORDER BY o.fecha_solicitud, f.nombre
+  `, [studentId])
+
+  return grades.rows.map((grade) => ({
+    gradeId: Number(grade.id_grado),
+    name: grade.nombre,
+    beltColor: grade.color_cinturon,
+    order: grade.orden_grado,
+    current: grade.actual,
+    required: Number(grade.formas_optativas),
+    electives: electives.rows
+      .filter((row) => row.id_grado === grade.id_grado)
+      .map((row) => ({
+        formId: Number(row.id_forma),
+        name: row.nombre,
+        style: row.estilo,
+        status: row.estado,
+        known: row.sabida,
+        requestedOn: row.fecha_solicitud,
+        reviewedOn: row.fecha_revision,
+      })),
+  }))
+}
+
+/**
+ * Formas que el alumno podría poner como optativa en ese cinturón: de cualquier estilo, salvo las
+ * obligatorias del estilo del cinturón y las que ya son optativas suyas. Primero las que ya sabe.
+ */
+export async function listElectiveCandidates(pool: Pool, studentId: number, gradeId: number): Promise<ElectiveCandidate[]> {
+  await requireStudent(pool, studentId)
+  const result = await pool.query<{ id_forma: string; nombre: string; estilo: string; sabida: boolean }>(`
+    SELECT f.id_forma::text, f.nombre, e.nombre AS estilo,
+           EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS sabida
+    FROM formas f
+    JOIN estilos e ON e.id_estilo = f.id_estilo
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM grado_forma gf
+        JOIN grados g ON g.id_grado = gf.id_grado
+        WHERE gf.id_forma = f.id_forma
+          AND gf.es_opcional = FALSE
+          AND g.id_estilo = (SELECT id_estilo FROM grados WHERE id_grado = $2)
+      )
+      AND NOT EXISTS (SELECT 1 FROM alumno_forma_optativa o WHERE o.id_alumno = $1 AND o.id_forma = f.id_forma)
+    ORDER BY sabida DESC, e.nombre, f.nombre
+  `, [studentId, gradeId])
+  return result.rows.map((row) => ({ formId: Number(row.id_forma), name: row.nombre, style: row.estilo, known: row.sabida }))
+}
+
+async function requireForm(pool: Pool, formId: number) {
+  const form = await pool.query('SELECT 1 FROM formas WHERE id_forma = $1', [formId])
+  if (!form.rowCount) throw new ApiError(404, 'No se encontró la forma.')
+}
+
+/** El alumno pide una optativa para un cinturón ya superado; queda pendiente hasta que el admin decida. */
+export async function requestElective(pool: Pool, studentId: number, gradeId: number, formId: number) {
+  const student = await requireStudent(pool, studentId)
+  await requireForm(pool, formId)
+  const grade = await pool.query<{ orden_grado: number; id_estilo: string }>(
+    'SELECT orden_grado, id_estilo::text FROM grados WHERE id_grado = $1',
+    [gradeId],
+  )
+  const slot = grade.rows[0]
+  if (!slot) throw new ApiError(404, 'No se encontró el cinturón.')
+  if (student.orden_grado === null || slot.id_estilo !== student.id_estilo || slot.orden_grado >= student.orden_grado) {
+    throw new ApiError(409, 'Solo puedes pedir optativas de cinturones que ya has superado.')
+  }
+  try {
+    await pool.query(
+      `INSERT INTO alumno_forma_optativa (id_alumno, id_grado, id_forma, estado) VALUES ($1, $2, $3, 'PENDIENTE')`,
+      [studentId, gradeId, formId],
+    )
+  } catch (error) {
+    translateRuleError(error)
+  }
+  return { gradeId, formId, status: 'PENDIENTE' as const }
+}
+
+/** El admin pone una optativa en cualquier cinturón del alumno (actual o superado). */
+export async function assignElective(pool: Pool, studentId: number, gradeId: number, formId: number) {
+  await requireStudent(pool, studentId)
+  await requireForm(pool, formId)
+  const grade = await pool.query('SELECT 1 FROM grados WHERE id_grado = $1', [gradeId])
+  if (!grade.rowCount) throw new ApiError(404, 'No se encontró el cinturón.')
+  try {
+    await pool.query(`
+      INSERT INTO alumno_forma_optativa (id_alumno, id_grado, id_forma, estado, fecha_revision)
+      VALUES ($1, $2, $3, 'APROBADA', CURRENT_TIMESTAMP)
+    `, [studentId, gradeId, formId])
+  } catch (error) {
+    translateRuleError(error)
+  }
+  return { gradeId, formId, status: 'APROBADA' as const }
+}
+
+/** El admin acepta una petición pendiente. */
+export async function approveElective(pool: Pool, studentId: number, formId: number) {
+  const result = await pool.query<{ id_grado: string }>(`
+    UPDATE alumno_forma_optativa
+    SET estado = 'APROBADA', fecha_revision = CURRENT_TIMESTAMP
+    WHERE id_alumno = $1 AND id_forma = $2 AND estado = 'PENDIENTE'
+    RETURNING id_grado::text
+  `, [studentId, formId])
+  if (!result.rows[0]) throw new ApiError(404, 'No hay ninguna petición pendiente de esa optativa.')
+  return { gradeId: Number(result.rows[0].id_grado), formId, status: 'APROBADA' as const }
+}
+
+/**
+ * El admin rechaza una petición pendiente o quita una optativa aprobada; el hueco queda libre. Si la
+ * forma ya constaba como sabida, sigue sabida: quitar la optativa no borra lo aprendido.
+ */
+export async function removeElective(pool: Pool, studentId: number, formId: number) {
+  const result = await pool.query<{ estado: ElectiveStatus }>(
+    'DELETE FROM alumno_forma_optativa WHERE id_alumno = $1 AND id_forma = $2 RETURNING estado',
+    [studentId, formId],
+  )
+  if (!result.rows[0]) throw new ApiError(404, 'Esa forma no es optativa de este alumno.')
+  return { formId, removed: true, wasPending: result.rows[0].estado === 'PENDIENTE' }
+}
+
+/** Peticiones de optativas que esperan al admin, las más antiguas primero. */
+export async function listPendingElectiveRequests(pool: Pool): Promise<PendingElectiveRequest[]> {
+  const result = await pool.query<{
+    id_alumno: string
+    alumno: string
+    id_grado: string
+    grado: string
+    id_forma: string
+    forma: string
+    estilo: string
+    fecha_solicitud: string
+  }>(`
+    SELECT o.id_alumno::text, a.nombre AS alumno, o.id_grado::text, g.nombre AS grado,
+           o.id_forma::text, f.nombre AS forma, e.nombre AS estilo,
+           to_char(o.fecha_solicitud AT TIME ZONE 'Europe/Madrid', 'YYYY-MM-DD') AS fecha_solicitud
+    FROM alumno_forma_optativa o
+    JOIN alumnos a ON a.id_alumno = o.id_alumno
+    JOIN grados g ON g.id_grado = o.id_grado
+    JOIN formas f ON f.id_forma = o.id_forma
+    JOIN estilos e ON e.id_estilo = f.id_estilo
+    WHERE o.estado = 'PENDIENTE'
+    ORDER BY o.fecha_solicitud, a.nombre
+  `)
+  return result.rows.map((row) => ({
+    studentId: Number(row.id_alumno),
+    student: row.alumno,
+    gradeId: Number(row.id_grado),
+    grade: row.grado,
+    formId: Number(row.id_forma),
+    form: row.forma,
+    style: row.estilo,
+    requestedOn: row.fecha_solicitud,
+  }))
+}

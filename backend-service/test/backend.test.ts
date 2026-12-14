@@ -155,6 +155,10 @@ function authHeaders(cookie: string | undefined) {
   return cookie ? { cookie } : {}
 }
 
+async function listExamReadyFor(cookie: string) {
+  return (await app.inject({ url: '/api/database/students/exam-ready', headers: authHeaders(cookie) })).json()
+}
+
 beforeAll(async () => {
   // Las pruebas de agenda usan fechas de los años 2090 para no chocar entre sí;
   // la prueba del horizonte del calendario lo vuelve a fijar en un año.
@@ -3021,6 +3025,181 @@ describe('student forms on grade changes', () => {
     })
     expect(demotion.statusCode).toBe(200)
     expect((await app.inject({ url: '/api/me/promotions', headers: authHeaders(instructorCookie) })).json()).toEqual([])
+  })
+})
+
+describe('elective forms per student', () => {
+  // Escenario propio: un estilo con tres cinturones (dos superados y el actual) y otro estilo.
+  async function electiveScenario() {
+    const suffix = randomUUID().slice(0, 8)
+    const style = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo optativas ${suffix}`])).rows[0]!.id_estilo)
+    const otherStyle = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Otro estilo ${suffix}`])).rows[0]!.id_estilo)
+    const grades = (await pool.query<{ id_grado: number }>(`
+      INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo)
+      VALUES ($1, 1, 'Blanco', $5), ($2, 2, 'Amarillo', $5), ($3, 3, 'Naranja', $5), ($4, 4, 'Verde', $5)
+      RETURNING id_grado
+    `, [`Primero ${suffix}`, `Segundo ${suffix}`, `Actual ${suffix}`, `Siguiente ${suffix}`, style])).rows.map((row) => Number(row.id_grado))
+    const [first, second, current, next] = grades as [number, number, number, number]
+    const forms = (await pool.query<{ id_forma: number }>(`
+      INSERT INTO formas (id_estilo, nombre)
+      SELECT CASE WHEN ajena THEN $2::bigint ELSE $1::bigint END, nombre || ' ' || $3
+      FROM unnest(
+        ARRAY['Obligatoria primero', 'Obligatoria siguiente', 'Libre del estilo', 'Ajena uno', 'Ajena dos', 'Ajena tres', 'Obligatoria actual'],
+        ARRAY[FALSE, FALSE, FALSE, TRUE, TRUE, TRUE, FALSE]
+      ) WITH ORDINALITY AS t(nombre, ajena, n)
+      ORDER BY n
+      RETURNING id_forma
+    `, [style, otherStyle, suffix])).rows.map((row) => Number(row.id_forma))
+    const [mandatoryFirst, mandatoryNext, freeOwn, foreignOne, foreignTwo, foreignThree, mandatoryCurrent] = forms as [number, number, number, number, number, number, number]
+    await pool.query(`
+      INSERT INTO grado_forma (id_grado, id_forma, es_opcional)
+      VALUES ($1, $2, FALSE), ($3, $4, FALSE), ($5, $6, FALSE)
+    `, [first, mandatoryFirst, next, mandatoryNext, current, mandatoryCurrent])
+    const email = `optativas-${suffix}@test.invalid`
+    const passwordHash = await bcrypt.hash('test-password-123', 4)
+    const student = Number((await pool.query<{ id_alumno: number }>(`
+      INSERT INTO alumnos (fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+      VALUES (CURRENT_DATE, TRUE, $1, $2, $3, $4, $5) RETURNING id_alumno
+    `, [current, style, email, passwordHash, `Alumno optativas ${suffix}`])).rows[0]!.id_alumno)
+    return { suffix, style, first, second, current, next, mandatoryFirst, mandatoryNext, freeOwn, foreignOne, foreignTwo, foreignThree, mandatoryCurrent, student, email }
+  }
+
+  it('starts every belt at 0 electives, so nothing changes until a number is set', async () => {
+    const s = await electiveScenario()
+    const limits = await pool.query<{ formas_optativas: number }>('SELECT formas_optativas FROM grados WHERE id_estilo = $1', [s.style])
+    expect(limits.rows.every((row) => Number(row.formas_optativas) === 0)).toBe(true)
+    const studentCookie = await sessionCookie(s.email)
+    const request = await app.inject({
+      method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId: s.first, formId: s.foreignOne },
+    })
+    expect(request.statusCode).toBe(409)
+    expect(request.json().message).toMatch(/todas sus optativas/u)
+    await expect(pool.query('UPDATE grados SET formas_optativas = 11 WHERE id_grado = $1', [s.first])).rejects.toMatchObject({ code: '23514' })
+  })
+
+  it('lets the student request electives only for passed belts and keeps the slot locked until the admin decides', async () => {
+    const s = await electiveScenario()
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = ANY($1::bigint[])', [[s.first, s.second, s.current]])
+    const studentCookie = await sessionCookie(s.email)
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const instructorCookie = await sessionCookie('instructor2@test.invalid')
+    const ask = (gradeId: number, formId: number, cookie = studentCookie) => app.inject({
+      method: 'POST', url: '/api/me/electives', headers: authHeaders(cookie), payload: { gradeId, formId },
+    })
+
+    expect((await app.inject({ method: 'POST', url: '/api/me/electives', payload: { gradeId: s.first, formId: s.foreignOne } })).statusCode).toBe(401)
+    expect((await ask(s.first, s.foreignOne, studentCookie)).statusCode).toBe(201)
+    // El hueco queda bloqueado: no puede pedir otra en ese cinturón hasta que se decida.
+    expect((await ask(s.first, s.foreignTwo)).statusCode).toBe(409)
+    // Ni en el cinturón actual ni en uno superior.
+    expect((await ask(s.current, s.foreignTwo)).statusCode).toBe(409)
+    expect((await ask(s.next, s.foreignTwo)).statusCode).toBe(409)
+    // Una obligatoria de cualquier cinturón de su estilo no vale.
+    const mandatory = await ask(s.second, s.mandatoryNext)
+    expect(mandatory.statusCode).toBe(409)
+    expect(mandatory.json().message).toMatch(/obligatoria/u)
+    // La misma forma no puede ser optativa en dos cinturones.
+    expect((await ask(s.second, s.foreignOne)).statusCode).toBe(409)
+    expect((await ask(s.second, 999_999_999)).statusCode).toBe(404)
+    expect((await app.inject({ method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId: 'x' } })).statusCode).toBe(400)
+
+    // Una forma libre de su propio estilo sí vale.
+    expect((await ask(s.second, s.freeOwn)).statusCode).toBe(201)
+
+    const mine = (await app.inject({ url: '/api/me/electives', headers: authHeaders(studentCookie) })).json()
+    expect(mine.map((slot: { gradeId: number }) => slot.gradeId)).toEqual([s.first, s.second, s.current])
+    expect(mine[0]).toMatchObject({ required: 1, current: false, electives: [expect.objectContaining({ formId: s.foreignOne, status: 'PENDIENTE', known: false })] })
+    expect(mine[2]).toMatchObject({ current: true, electives: [] })
+
+    // Solo el admin ve las pendientes y decide; el instructor solo lee la ficha.
+    expect((await app.inject({ url: '/api/database/electives/pending', headers: authHeaders(instructorCookie) })).statusCode).toBe(403)
+    expect((await app.inject({ url: `/api/database/students/${s.student}/electives`, headers: authHeaders(instructorCookie) })).statusCode).toBe(200)
+    expect((await app.inject({ url: `/api/database/students/${s.student}/electives`, headers: authHeaders(studentCookie) })).statusCode).toBe(403)
+    const approve = (formId: number, cookie: string) => app.inject({
+      method: 'POST', url: `/api/database/students/${s.student}/electives/${formId}/approve`, headers: authHeaders(cookie),
+    })
+    expect((await approve(s.foreignOne, instructorCookie)).statusCode).toBe(403)
+    expect((await approve(s.foreignOne, studentCookie)).statusCode).toBe(403)
+    const pending = (await app.inject({ url: '/api/database/electives/pending', headers: authHeaders(adminCookie) })).json()
+    expect(pending.filter((row: { studentId: number }) => row.studentId === s.student).map((row: { formId: number }) => row.formId))
+      .toEqual([s.foreignOne, s.freeOwn])
+
+    // Aceptar una optativa de un cinturón superado la deja como sabida.
+    expect((await approve(s.foreignOne, adminCookie)).json()).toMatchObject({ gradeId: s.first, formId: s.foreignOne, status: 'APROBADA' })
+    expect((await approve(s.foreignOne, adminCookie)).statusCode).toBe(404)
+    expect((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, s.foreignOne])).rowCount).toBe(1)
+
+    // Rechazar libera el hueco y el alumno puede pedir otra.
+    const rejected = await app.inject({ method: 'DELETE', url: `/api/database/students/${s.student}/electives/${s.freeOwn}`, headers: authHeaders(adminCookie) })
+    expect(rejected.json()).toMatchObject({ removed: true, wasPending: true })
+    expect((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, s.freeOwn])).rowCount).toBe(0)
+    expect((await ask(s.second, s.foreignTwo)).statusCode).toBe(201)
+
+    // La tabla no se puede tocar desde el modo avanzado.
+    expect((await app.inject({ url: '/api/database/tables/alumno_forma_optativa/rows', headers: authHeaders(adminCookie) })).statusCode).toBe(403)
+  })
+
+  it('lets only the admin set current-belt electives and counts them for exam readiness and the profile', async () => {
+    const s = await electiveScenario()
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = $1', [s.current])
+    const studentCookie = await sessionCookie(s.email)
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const instructorCookie = await sessionCookie('instructor2@test.invalid')
+    const ready = async () => (await listExamReadyFor(adminCookie)).some((row: { id_alumno: string }) => row.id_alumno === String(s.student))
+    const assign = (formId: number, cookie: string, gradeId = s.current) => app.inject({
+      method: 'POST', url: `/api/database/students/${s.student}/electives`, headers: authHeaders(cookie), payload: { gradeId, formId },
+    })
+
+    // Obligatoria hecha pero sin optativa: aún no está listo.
+    await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)', [s.student, s.mandatoryCurrent])
+    expect(await ready()).toBe(false)
+
+    expect((await assign(s.foreignOne, instructorCookie)).statusCode).toBe(403)
+    expect((await assign(s.foreignOne, studentCookie)).statusCode).toBe(403)
+    const candidates = (await app.inject({ url: `/api/database/students/${s.student}/electives/candidates?gradeId=${s.current}`, headers: authHeaders(adminCookie) })).json()
+    const candidateIds = candidates.map((form: { formId: number }) => form.formId)
+    expect(candidateIds).toEqual(expect.arrayContaining([s.freeOwn, s.foreignOne, s.foreignTwo]))
+    expect(candidateIds).not.toContain(s.mandatoryFirst)
+    expect(candidateIds).not.toContain(s.mandatoryCurrent)
+    expect(candidateIds).not.toContain(s.mandatoryNext)
+    expect((await assign(s.foreignOne, adminCookie)).statusCode).toBe(201)
+    expect((await assign(s.foreignTwo, adminCookie)).statusCode).toBe(409)
+
+    // Aprobada pero sin aprender: no cuenta todavía; al 100 % sí.
+    expect(await ready()).toBe(false)
+    const profile = (await app.inject({ url: '/api/me/profile', headers: authHeaders(studentCookie) })).json()
+    expect(profile.gradeForms).toEqual([
+      expect.objectContaining({ id: s.mandatoryCurrent, optional: false, elective: false, known: true }),
+      expect.objectContaining({ id: s.foreignOne, optional: true, elective: true, known: false }),
+    ])
+    const performanceForms = (await app.inject({ url: '/api/performance/forms', headers: authHeaders(studentCookie) })).json()
+    expect(performanceForms.find((form: { id: number }) => form.id === s.foreignOne)).toMatchObject({ inCurrentGrade: true, optional: true, elective: true })
+    const progress = await app.inject({
+      method: 'PUT', url: `/api/me/forms/${s.foreignOne}/progress`, headers: authHeaders(studentCookie), payload: { percent: 100 },
+    })
+    expect(progress.statusCode).toBe(200)
+    expect(await ready()).toBe(true)
+    expect((await app.inject({ url: '/api/me/exam', headers: authHeaders(studentCookie) })).json()).toEqual({ nextGrade: `Siguiente ${s.suffix}` })
+
+    // Al subir de grado, la optativa aprobada del cinturón superado queda como sabida.
+    await pool.query('UPDATE alumnos SET id_grado = $2 WHERE id_alumno = $1', [s.student, s.next])
+    expect((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, s.foreignOne])).rowCount).toBe(1)
+
+    // Quitar una optativa no borra lo aprendido.
+    const removed = await app.inject({ method: 'DELETE', url: `/api/database/students/${s.student}/electives/${s.foreignOne}`, headers: authHeaders(adminCookie) })
+    expect(removed.json()).toMatchObject({ removed: true, wasPending: false })
+    expect((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, s.foreignOne])).rowCount).toBe(1)
+  })
+
+  it('never exceeds the number of electives of a belt with simultaneous requests', async () => {
+    const s = await electiveScenario()
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = $1', [s.first])
+    const studentCookie = await sessionCookie(s.email)
+    const results = await Promise.all([s.foreignOne, s.foreignTwo, s.foreignThree].map((formId) => app.inject({
+      method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId: s.first, formId },
+    })))
+    expect(results.map((result) => result.statusCode).sort()).toEqual([201, 409, 409])
+    expect((await pool.query('SELECT count(*)::int AS n FROM alumno_forma_optativa WHERE id_alumno = $1', [s.student])).rows[0].n).toBe(1)
   })
 })
 

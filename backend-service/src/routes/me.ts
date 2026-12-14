@@ -4,6 +4,7 @@ import { z } from 'zod'
 
 import { hashPassword, MIN_PASSWORD_LENGTH, passwordMatches } from '../auth/auth-service.js'
 import { requireUser } from '../domain/auth.js'
+import { listElectiveCandidates, listElectiveSlots, requestElective } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
 import { ApiError } from '../errors.js'
 
@@ -13,6 +14,7 @@ const readLimit = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } 
 const writeLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }
 const formId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const progressInput = z.object({ percent: z.number().int().min(0).max(100) }).strict()
+const electiveInput = z.object({ gradeId: formId, formId }).strict()
 const passwordInput = z.object({ currentPassword: z.string().min(1), newPassword: z.string().min(1) }).strict()
 
 function parseFormId(value: string) {
@@ -189,19 +191,34 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         descripcion: string | null
         estilo: string
         es_opcional: boolean
+        es_optativa: boolean
         sabida: boolean
         porcentaje: number | null
         fecha_actualizacion: string | null
       }>(`
-        SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo, gf.es_opcional,
+        -- Obligatorias y opcionales del grado, y las optativas aprobadas del alumno en ese grado (que se
+        -- envían como opcionales para que la app Android las siga mostrando sin cambios).
+        WITH formas_grado AS (
+          SELECT gf.id_forma, gf.es_opcional, FALSE AS es_optativa
+          FROM grado_forma gf
+          WHERE gf.id_grado = $2
+            AND NOT EXISTS (
+              SELECT 1 FROM alumno_forma_optativa o
+              WHERE o.id_alumno = $1 AND o.id_forma = gf.id_forma AND o.id_grado = $2 AND o.estado = 'APROBADA'
+            )
+          UNION ALL
+          SELECT o.id_forma, TRUE AS es_opcional, TRUE AS es_optativa
+          FROM alumno_forma_optativa o
+          WHERE o.id_alumno = $1 AND o.id_grado = $2 AND o.estado = 'APROBADA'
+        )
+        SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo, fg.es_opcional, fg.es_optativa,
                EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS sabida,
                p.porcentaje, to_char(p.fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
-        FROM grado_forma gf
-        JOIN formas f ON f.id_forma = gf.id_forma
+        FROM formas_grado fg
+        JOIN formas f ON f.id_forma = fg.id_forma
         JOIN estilos e ON e.id_estilo = f.id_estilo
         LEFT JOIN alumno_forma_progreso p ON p.id_alumno = $1 AND p.id_forma = f.id_forma
-        WHERE gf.id_grado = $2
-        ORDER BY gf.es_opcional, e.nombre, f.nombre
+        ORDER BY fg.es_opcional, NOT fg.es_optativa, e.nombre, f.nombre
       `, [user.studentId, student.id_grado]),
       pool.query<{ id_instructor: string; especialidad: string | null; fecha_contratacion: string | null; activo: boolean; estilos: string[] }>(`
         SELECT i.id_instructor::text, sp.nombre AS especialidad,
@@ -255,6 +272,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         description: form.descripcion,
         style: form.estilo,
         optional: form.es_opcional,
+        elective: form.es_optativa,
         known: form.sabida,
         learning: !form.sabida && form.porcentaje !== null
           ? { percent: Number(form.porcentaje), updatedOn: form.fecha_actualizacion }
@@ -309,10 +327,16 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     if (!parsed.success) throw new ApiError(400, 'El avance debe ser un número entero entre 0 y 100.')
 
     const form = await pool.query<{ sabida: boolean }>(`
-      SELECT EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = gf.id_forma) AS sabida
+      SELECT EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = $2) AS sabida
       FROM alumnos a
-      JOIN grado_forma gf ON gf.id_grado = a.id_grado AND gf.id_forma = $2
       WHERE a.id_alumno = $1
+        AND (
+          EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
+          OR EXISTS (
+            SELECT 1 FROM alumno_forma_optativa o
+            WHERE o.id_alumno = $1 AND o.id_grado = a.id_grado AND o.id_forma = $2 AND o.estado = 'APROBADA'
+          )
+        )
     `, [studentId, id])
     if (!form.rows[0]) throw new ApiError(404, 'Esa forma no pertenece a tu grado.')
     if (form.rows[0].sabida) throw new ApiError(409, 'Esa forma ya figura como sabida en tu ficha.')
@@ -334,5 +358,25 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     const result = await pool.query('DELETE FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [studentId, id])
     if (!result.rowCount) throw new ApiError(404, 'No estabas aprendiendo esa forma.')
     return { formId: id, removed: true }
+  })
+
+  // Optativas propias: ver los cinturones (superados y actual) con sus huecos, y pedir las de los
+  // cinturones superados para reconstruir el currículum. El hueco queda bloqueado hasta que el admin
+  // acepte o rechace; el alumno no puede cancelar ni cambiar una petición.
+  app.get('/electives', readLimit, async (request) => {
+    return listElectiveSlots(pool, requireStudentId(request))
+  })
+
+  app.get<{ Querystring: { gradeId?: string } }>('/electives/candidates', readLimit, async (request) => {
+    const studentId = requireStudentId(request)
+    return listElectiveCandidates(pool, studentId, parseFormId(request.query.gradeId ?? ''))
+  })
+
+  app.post<{ Body: unknown }>('/electives', writeLimit, async (request, reply) => {
+    const studentId = requireStudentId(request)
+    const parsed = electiveInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Indica el cinturón y la forma.')
+    const created = await requestElective(pool, studentId, parsed.data.gradeId, parsed.data.formId)
+    return reply.code(201).send(created)
   })
 }
