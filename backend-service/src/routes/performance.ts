@@ -50,15 +50,22 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
       conocida: boolean
       en_grado_actual: boolean
       es_opcional: boolean
+      es_optativa: boolean
     }>(`
+      -- Las optativas aprobadas del grado actual cuentan como del grado y se envían como opcionales
+      -- (compatibilidad con la app Android), además de marcarse como optativas.
       SELECT f.id_forma::text, f.nombre, e.nombre AS estilo,
              EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS conocida,
-             gf.id_forma IS NOT NULL AS en_grado_actual, COALESCE(gf.es_opcional, FALSE) AS es_opcional
+             gf.id_forma IS NOT NULL OR o.id_forma IS NOT NULL AS en_grado_actual,
+             COALESCE(gf.es_opcional, FALSE) OR o.id_forma IS NOT NULL AS es_opcional,
+             o.id_forma IS NOT NULL AS es_optativa
       FROM formas f
       JOIN estilos e ON e.id_estilo = f.id_estilo
       LEFT JOIN grado_forma gf ON gf.id_forma = f.id_forma
         AND gf.id_grado = (SELECT id_grado FROM alumnos WHERE id_alumno = $1)
-      ORDER BY COALESCE(gf.es_opcional, FALSE), e.nombre, f.nombre
+      LEFT JOIN alumno_forma_optativa o ON o.id_forma = f.id_forma AND o.id_alumno = $1 AND o.estado = 'APROBADA'
+        AND o.id_grado = (SELECT id_grado FROM alumnos WHERE id_alumno = $1)
+      ORDER BY COALESCE(gf.es_opcional, FALSE) OR o.id_forma IS NOT NULL, o.id_forma IS NULL, e.nombre, f.nombre
     `, [user.studentId])
     return result.rows.map((form) => ({
       id: Number(form.id_forma),
@@ -67,6 +74,7 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
       known: form.conocida,
       inCurrentGrade: form.en_grado_actual,
       optional: form.es_opcional,
+      elective: form.es_optativa,
     }))
   })
 

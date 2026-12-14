@@ -5,6 +5,9 @@ import { z } from 'zod'
 import { hashPassword, isBcryptHash, isEmailAvailable, MIN_PASSWORD_LENGTH } from '../auth/auth-service.js'
 import { currentUser, requireRole, Roles, type SessionUser } from '../domain/auth.js'
 import { inTransaction } from '../db/pool.js'
+import {
+  approveElective, assignElective, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective,
+} from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
 import { ApiError } from '../errors.js'
 import {
@@ -34,7 +37,7 @@ type TableColumnInfo = {
 }
 
 const identifierPattern = /^[a-zA-Z_][a-zA-Z0-9_]*$/u
-const internalTables = new Set(['alumno_forma_omitida', 'api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
+const internalTables = new Set(['alumno_forma_omitida', 'alumno_forma_optativa', 'api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
 const unlistedTables = new Set(['alumno_comentarios', 'asistencias_curso'])
 const blockedAllMutationTables = new Set(['alumno_comentarios', ...internalTables])
 const selfServiceTables = new Set(['asistencias_curso'])
@@ -60,6 +63,13 @@ function withoutColumns(row: Row, hidden: ReadonlySet<string>): Row {
   return Object.fromEntries(Object.entries(row).filter(([column]) => !hidden.has(column)))
 }
 
+const electiveId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const electiveInput = z.object({ gradeId: electiveId, formId: electiveId }).strict()
+function parseElectiveId(value: string) {
+  const parsed = electiveId.safeParse(value)
+  if (!parsed.success) throw new ApiError(400, 'Identificador inválido.')
+  return parsed.data
+}
 const progressInput = z.object({ percent: z.number().int().min(0).max(100) }).strict()
 const knownFormsInput = z.object({
   formIds: z.array(z.union([z.string().regex(/^\d+$/u), z.number().int().positive()])).min(1).max(100),
@@ -842,11 +852,17 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
 
       const form = await pool.query<{ sabida: boolean }>(`
         SELECT EXISTS (
-          SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = gf.id_forma
+          SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = $2
         ) AS sabida
         FROM alumnos a
-        JOIN grado_forma gf ON gf.id_grado = a.id_grado AND gf.id_forma = $2
         WHERE a.id_alumno = $1
+          AND (
+            EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
+            OR EXISTS (
+              SELECT 1 FROM alumno_forma_optativa o
+              WHERE o.id_alumno = $1 AND o.id_grado = a.id_grado AND o.id_forma = $2 AND o.estado = 'APROBADA'
+            )
+          )
       `, [studentId, formId])
       if (!form.rows[0]) throw new ApiError(404, 'Esa forma no pertenece al grado actual del alumno.')
       if (form.rows[0].sabida) throw new ApiError(409, 'Esa forma ya figura como sabida en la ficha del alumno.')
@@ -862,6 +878,55 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       return { studentId: Number(studentId), formId: Number(formId), percent: Number(row.porcentaje), updatedOn: row.fecha_actualizacion }
     },
   )
+
+  // Optativas de un alumno: el admin y los instructores las ven; solo el admin las pone, acepta,
+  // rechaza o quita (las reglas las aplica la base de datos, V50).
+  app.get<{ Params: { studentId: string } }>('/students/:studentId/electives', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
+    const studentId = parseElectiveId(request.params.studentId)
+    return listElectiveSlots(pool, studentId)
+  })
+
+  app.get<{ Params: { studentId: string }; Querystring: { gradeId?: string } }>(
+    '/students/:studentId/electives/candidates', readLimit, async (request) => {
+      requireRole(request, [Roles.ADMIN])
+      const studentId = parseElectiveId(request.params.studentId)
+      const gradeId = electiveId.safeParse(request.query.gradeId)
+      if (!gradeId.success) throw new ApiError(400, 'Indica el cinturón.')
+      return listElectiveCandidates(pool, studentId, gradeId.data)
+    },
+  )
+
+  app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/electives', writeLimit, async (request, reply) => {
+    requireRole(request, [Roles.ADMIN])
+    const studentId = parseElectiveId(request.params.studentId)
+    const parsed = electiveInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Indica el cinturón y la forma.')
+    return reply.code(201).send(await assignElective(pool, studentId, parsed.data.gradeId, parsed.data.formId))
+  })
+
+  app.post<{ Params: { studentId: string; formId: string } }>(
+    '/students/:studentId/electives/:formId/approve', writeLimit, async (request) => {
+      requireRole(request, [Roles.ADMIN])
+      const studentId = parseElectiveId(request.params.studentId)
+      const formId = parseElectiveId(request.params.formId)
+      return approveElective(pool, studentId, formId)
+    },
+  )
+
+  app.delete<{ Params: { studentId: string; formId: string } }>(
+    '/students/:studentId/electives/:formId', writeLimit, async (request) => {
+      requireRole(request, [Roles.ADMIN])
+      const studentId = parseElectiveId(request.params.studentId)
+      const formId = parseElectiveId(request.params.formId)
+      return removeElective(pool, studentId, formId)
+    },
+  )
+
+  app.get('/electives/pending', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    return listPendingElectiveRequests(pool)
+  })
 
   // Alumnos listos para examen (todas las obligatorias de su grado al 100 % o sabidas): admin e instructores.
   app.get('/students/exam-ready', readLimit, async (request) => {
