@@ -395,6 +395,7 @@ const eventSelect = `
          c.tipo_curso,
          c.visibilidad,
          i.nombre AS instructor_nombre,
+         NOT i.activo AS sin_instructor,
          s.nombre AS sala_nombre,
          ca.limite_participantes,
          ca.mostrar_asistentes,
@@ -458,6 +459,7 @@ function presentRestrictedEvent(row: EventRow) {
     estado_instructor: row.estado_instructor,
     curso_nombre: row.curso_nombre,
     tipo_curso: row.tipo_curso,
+    sin_instructor: false,
     curso_tema: null,
     curso_descripcion: null,
     descripcion: null,
@@ -485,6 +487,10 @@ function presentEvent(row: EventRow, viewer: CalendarViewer, wushu: boolean) {
   const countVisible = row.mostrar_asistentes || viewer.role !== 'USER'
   return {
     ...event,
+    // Si quien la tenía está de baja o desactivado, la clase queda «sin instructor» hasta que el admin
+    // asigne a otro (se conserva quién era, por si se reactiva).
+    instructor_nombre: row.sin_instructor ? null : row.instructor_nombre,
+    sin_instructor: Boolean(row.sin_instructor),
     limite_participantes: limit,
     asistentes: countVisible ? { alumnos: Number(students), instructores: Number(instructors) } : null,
     completo: limit !== null && Number(students) >= limit,

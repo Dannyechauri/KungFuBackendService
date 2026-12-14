@@ -574,6 +574,18 @@ async function deleteInstructorAssignments(client: PoolClient, instructorId: str
   await client.query('DELETE FROM instructor_estilo WHERE id_instructor = $1', [instructorId])
 }
 
+// Un instructor con clases u horarios (pasados o futuros) no se borra: se perdería el historial. Se le
+// da de baja, que lo conserva todo y se puede deshacer; sus clases futuras quedan «sin instructor».
+async function instructorHasClassHistory(db: Pool | PoolClient, instructorId: string) {
+  const result = await db.query<{ history: boolean }>(`
+    SELECT EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1)
+      OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1) AS history
+  `, [instructorId])
+  return result.rows[0]!.history
+}
+
+const classHistoryMessage = 'Este instructor tiene historial de clases y no se puede borrar sin perderlo. Dale de baja: se conserva todo y sus clases futuras quedan sin instructor hasta que asignes a otro.'
+
 async function deleteRow(pool: Pool, tableName: string, id: string, user: SessionUser, confirmAssignments = false) {
   if (tableName === 'administradores') {
     // Contar y borrar en la misma transacción con la tabla bloqueada: dos borrados
@@ -618,6 +630,7 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
         'SELECT id_instructor::text FROM instructores WHERE id_alumno::text = $1 FOR UPDATE', [studentId],
       )
       const instructorId = instructor.rows[0]?.id_instructor
+      if (instructorId && await instructorHasClassHistory(client, instructorId)) throw new ApiError(409, classHistoryMessage)
       if (instructorId) {
         await deleteInstructorAssignments(client, instructorId)
         await client.query('DELETE FROM instructores WHERE id_instructor = $1', [instructorId])
@@ -667,6 +680,7 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
         'SELECT id_alumno::text FROM instructores WHERE id_instructor::text = $1 FOR UPDATE', [instructorId],
       )
       if (!instructor.rows[0]) return false
+      if (await instructorHasClassHistory(client, instructorId!)) throw new ApiError(409, classHistoryMessage)
       if (await instructorHasAssignments(client, instructorId!) && !confirmAssignments) {
         throw new ApiError(409, 'Este instructor tiene clases, horarios o participaciones como instructor. Confirma su eliminación y vuelve a intentarlo.')
       }
@@ -862,7 +876,61 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     const [instructorId] = parsePrimaryKeyValues(request.params.instructorId, 1)
     const instructor = await pool.query('SELECT 1 FROM instructores WHERE id_instructor::text = $1', [instructorId])
     if (!instructor.rowCount) throw new ApiError(404, 'No se encontró el instructor.')
-    return { hasAssignments: await instructorHasAssignments(pool, instructorId!) }
+    return {
+      hasAssignments: await instructorHasAssignments(pool, instructorId!),
+      hasClassHistory: await instructorHasClassHistory(pool, instructorId!),
+    }
+  })
+
+  // Lo que quedará «sin instructor» si se da de baja o se desactiva la cuenta de un alumno instructor:
+  // sus clases futuras activas y sus horarios habituales activos. Solo admin, para el aviso previo.
+  app.get<{ Params: { studentId: string } }>('/students/:studentId/instructor-load', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
+    const result = await pool.query<{ id_instructor: string | null; clases: number; horarios: number }>(`
+      SELECT i.id_instructor::text,
+             (SELECT count(*)::int FROM cursos_agendados ca
+              WHERE ca.id_instructor = i.id_instructor AND ca.activo AND NOT ca.oculto_calendario
+                AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')) AS clases,
+             (SELECT count(*)::int FROM horarios_recurrentes hr
+              WHERE hr.id_instructor = i.id_instructor AND hr.activo
+                AND (hr.fecha_fin IS NULL OR hr.fecha_fin >= CURRENT_DATE)) AS horarios
+      FROM alumnos a
+      LEFT JOIN instructores i ON i.id_alumno = a.id_alumno
+      WHERE a.id_alumno::text = $1
+    `, [studentId])
+    const row = result.rows[0]
+    if (!row) throw new ApiError(404, 'No se encontró el alumno.')
+    return { instructorId: row.id_instructor === null ? null : Number(row.id_instructor), futureSessions: row.id_instructor === null ? 0 : row.clases, activeRules: row.id_instructor === null ? 0 : row.horarios }
+  })
+
+  // Clases futuras y horarios habituales cuyo instructor está de baja o desactivado: el admin elige a
+  // otro desde el calendario (en un horario, el cambio vale para todas las clases siguientes).
+  app.get('/classes/without-instructor', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const sessions = await pool.query(`
+      SELECT ca.id_curso_agendado::text, ca.id_horario_recurrente::text, c.nombre AS curso,
+             to_char(ca.fecha_hora, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora,
+             to_char(ca.fecha_hora_fin, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora_fin,
+             i.id_instructor::text, i.nombre AS instructor_anterior
+      FROM cursos_agendados ca
+      JOIN cursos c ON c.id_curso = ca.id_curso
+      JOIN instructores i ON i.id_instructor = ca.id_instructor
+      WHERE NOT i.activo AND ca.activo AND NOT ca.oculto_calendario
+        AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+      ORDER BY ca.fecha_hora, ca.id_curso_agendado
+    `)
+    const rules = await pool.query(`
+      SELECT hr.id_horario_recurrente::text, c.nombre AS curso, hr.dia_semana,
+             to_char(hr.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(hr.hora_fin, 'HH24:MI') AS hora_fin,
+             i.id_instructor::text, i.nombre AS instructor_anterior
+      FROM horarios_recurrentes hr
+      JOIN cursos c ON c.id_curso = hr.id_curso
+      JOIN instructores i ON i.id_instructor = hr.id_instructor
+      WHERE NOT i.activo AND hr.activo AND (hr.fecha_fin IS NULL OR hr.fecha_fin >= CURRENT_DATE)
+      ORDER BY hr.dia_semana, hr.hora_inicio, hr.id_horario_recurrente
+    `)
+    return { sessions: sessions.rows, rules: rules.rows }
   })
 
   app.put<{ Params: { studentId: string; formId: string }; Body: unknown }>(
