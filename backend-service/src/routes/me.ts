@@ -6,6 +6,7 @@ import { hashPassword, MIN_PASSWORD_LENGTH, passwordMatches } from '../auth/auth
 import { requireUser } from '../domain/auth.js'
 import { listElectiveCandidates, listElectiveSlots, requestElective } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
+import { knownFormBeltColumns, knownFormBeltJoin, presentKnownFormBelt, type KnownFormBeltRow } from '../domain/known-form-belt.js'
 import { ApiError } from '../errors.js'
 
 type MeRoutesOptions = { pool: Pool }
@@ -191,14 +192,16 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     if (!student) throw new ApiError(404, 'Esta cuenta no tiene ficha de alumno')
 
     const [knownForms, gradeForms, instructor] = await Promise.all([
-      pool.query<{ id_forma: string; nombre: string; descripcion: string | null; estilo: string; fecha_aprendida: string }>(`
+      // En el orden en que se aprendieron (y, el mismo día, por cinturón), con el cinturón de cada una.
+      pool.query<{ id_forma: string; nombre: string; descripcion: string | null; estilo: string; fecha_aprendida: string } & KnownFormBeltRow>(`
         SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo,
-               to_char(af.fecha_aprendida, 'YYYY-MM-DD') AS fecha_aprendida
+               to_char(af.fecha_aprendida, 'YYYY-MM-DD') AS fecha_aprendida, ${knownFormBeltColumns}
         FROM alumno_forma af
         JOIN formas f ON f.id_forma = af.id_forma
         JOIN estilos e ON e.id_estilo = f.id_estilo
+        ${knownFormBeltJoin}
         WHERE af.id_alumno = $1
-        ORDER BY e.nombre, af.fecha_aprendida, f.nombre
+        ORDER BY e.nombre, af.fecha_aprendida, cinturon.orden_grado NULLS LAST, f.nombre
       `, [user.studentId]),
       pool.query<{
         id_forma: string
@@ -282,6 +285,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         description: form.descripcion,
         style: form.estilo,
         learnedOn: form.fecha_aprendida,
+        belt: presentKnownFormBelt(form),
       })),
       gradeForms: (student.es_wushu ? gradeForms.rows : []).map((form) => ({
         id: Number(form.id_forma),

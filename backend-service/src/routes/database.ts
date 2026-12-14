@@ -10,6 +10,7 @@ import {
 } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
 import { seesClassFully, viewerIsWushu } from '../agenda/calendar-service.js'
+import { knownFormBeltColumns, knownFormBeltJoin } from '../domain/known-form-belt.js'
 import { ApiError } from '../errors.js'
 import {
   calendarActor,
@@ -825,15 +826,17 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
   app.get<{ Params: { studentId: string } }>('/students/:studentId/known-forms', readLimit, async (request) => {
     requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
     const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
+    // Con el cinturón al que pertenece cada forma (currículum marcial), en el orden en que las aprendió.
     const result = await pool.query<Row>(`
       SELECT af.id_alumno::text, af.id_forma::text,
              to_char(af.fecha_aprendida, 'YYYY-MM-DD') AS fecha_aprendida,
-             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo
+             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo, ${knownFormBeltColumns}
       FROM alumno_forma af
       JOIN formas f ON f.id_forma = af.id_forma
       JOIN estilos e ON e.id_estilo = f.id_estilo
+      ${knownFormBeltJoin}
       WHERE af.id_alumno = $1
-      ORDER BY e.nombre, af.fecha_aprendida, f.nombre
+      ORDER BY e.nombre, af.fecha_aprendida, cinturon.orden_grado NULLS LAST, f.nombre
     `, [studentId])
     return result.rows
   })
