@@ -4,6 +4,7 @@ import { z } from 'zod'
 
 import { hashPassword, MIN_PASSWORD_LENGTH, passwordMatches } from '../auth/auth-service.js'
 import { requireUser } from '../domain/auth.js'
+import { listExamReady } from '../domain/exam-readiness.js'
 import { ApiError } from '../errors.js'
 
 type MeRoutesOptions = { pool: Pool }
@@ -66,6 +67,13 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     }
     request.session.delete()
     return { updated: true }
+  })
+
+  /** Si el alumno tiene todas las formas obligatorias de su grado para el examen: el grado al que optaría. */
+  app.get('/exam', readLimit, async (request) => {
+    const studentId = requireStudentId(request)
+    const [ready] = await listExamReady(pool, studentId)
+    return { nextGrade: ready?.grado_siguiente ?? null }
   })
 
   app.get('/birthdays/today', readLimit, async (request) => {

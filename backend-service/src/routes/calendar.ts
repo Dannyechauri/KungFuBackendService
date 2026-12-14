@@ -127,6 +127,9 @@ function assertSettingsAllowed(user: SessionUser, input: { participantLimit?: un
 
 const readLimit = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } }
 const writeLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }
+// Apuntarse y «No puedo ir»: de sobra para uso normal (apuntarse a una serie es una sola petición),
+// pero corta el apuntarse y desapuntarse sin fin.
+const participationLimit = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }
 
 export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (app, { pool }) => {
   app.get('/instructors', readLimit, async (request) => {
@@ -241,7 +244,7 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
     return listEventParticipants(pool, parseId(request.params.id))
   })
 
-  app.post<{ Params: { id: string }; Body: unknown }>('/events/:id/participation', writeLimit, async (request) => {
+  app.post<{ Params: { id: string }; Body: unknown }>('/events/:id/participation', participationLimit, async (request) => {
     const user = requireUser(request)
     const input = parseBody(participationInput, request.body ?? {})
     return joinEvent(pool, {
@@ -250,7 +253,7 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
     }, parseId(request.params.id), input.scope, input.role)
   })
 
-  app.delete<{ Params: { id: string }; Querystring: { scope?: string } }>('/events/:id/participation', writeLimit, async (request) => {
+  app.delete<{ Params: { id: string }; Querystring: { scope?: string } }>('/events/:id/participation', participationLimit, async (request) => {
     const user = requireUser(request)
     const scope = parseBody(participationScope, request.query.scope)
     return leaveEvent(pool, {

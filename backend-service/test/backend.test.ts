@@ -208,6 +208,31 @@ describe('auth and backwards-compatible database API', () => {
     expect(afterLogout.statusCode).toBe(401)
   })
 
+  it('keeps the session one month in the browser and three months in the installed app', async () => {
+    const day = 24 * 60 * 60
+    const sessionFor = async (installedApp: boolean, ip: string) => {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        remoteAddress: ip,
+        payload: { email: 'student@test.invalid', password: 'test-password-123', installedApp },
+      })
+      expect(response.statusCode).toBe(200)
+      const cookie = response.headers['set-cookie']?.toString() ?? ''
+      const days = Number(/Max-Age=(\d+)/u.exec(cookie)?.[1]) / day
+      const me = await app.inject({ url: '/api/auth/me', headers: { cookie: cookie.split(';')[0]! } })
+      expect(me.statusCode).toBe(200)
+      return days
+    }
+    expect(await sessionFor(false, '198.51.100.31')).toBe(30)
+    expect(await sessionFor(true, '198.51.100.32')).toBe(90)
+    const stored = await pool.query<{ days: number }>(`
+      SELECT round(EXTRACT(EPOCH FROM (max(expires_at) - NOW())) / 86400)::int AS days
+      FROM api_sessions WHERE role = 'USER'
+    `)
+    expect(stored.rows[0]!.days).toBe(90)
+  })
+
   it('distinguishes instructor and student roles at login', async () => {
     const teacher = await login('instructor@test.invalid')
     const student = await login('student@test.invalid')
@@ -226,13 +251,13 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(adminCookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Toggle Ñandú', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'toggle@test.invalid' },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Toggle Ñandú', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'toggle@test.invalid' },
     })
     expect(created.statusCode).toBe(200)
     expect(created.json()).not.toHaveProperty('password_hash')
     const studentId = Number(created.json().id_alumno)
 
-    const { response, cookie } = await login('toggle@test.invalid', 'togglenandu')
+    const { response, cookie } = await login('toggle@test.invalid', 'test-password-123')
     expect(response.json()).toMatchObject({ role: 'USER', instructorId: null })
 
     const promoted = await app.inject({
@@ -247,7 +272,7 @@ describe('auth and backwards-compatible database API', () => {
     const linked = await pool.query('SELECT id_instructor, nombre, activo FROM instructores WHERE id_alumno = $1', [studentId])
     expect(linked.rows[0]).toMatchObject({ nombre: 'Toggle Ñandú', activo: true })
     expect(Number(me.json().instructorId)).toBe(Number(linked.rows[0].id_instructor))
-    expect((await login('toggle@test.invalid', 'togglenandu')).response.statusCode).toBe(200)
+    expect((await login('toggle@test.invalid', 'test-password-123')).response.statusCode).toBe(200)
 
     const demoted = await app.inject({
       method: 'PUT',
@@ -267,7 +292,7 @@ describe('auth and backwards-compatible database API', () => {
       payload: { activo: false },
     })
     expect((await app.inject({ url: '/api/auth/me', headers: authHeaders(cookie) })).statusCode).toBe(401)
-    expect((await login('toggle@test.invalid', 'togglenandu')).response.statusCode).toBe(401)
+    expect((await login('toggle@test.invalid', 'test-password-123')).response.statusCode).toBe(401)
   })
 
   it('lets only the admin change student passwords', async () => {
@@ -276,10 +301,20 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(adminCookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'José Pérez', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'pwd@test.invalid' },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'José Pérez', id_grado: ids.grade, id_estilo_principal: ids.style, correo_electronico: 'pwd@test.invalid' },
     })
     const studentId = created.json().id_alumno
-    expect((await login('pwd@test.invalid', 'joseperez')).response.statusCode).toBe(200)
+    // La contraseña ya no es el nombre: es la que se indica al dar de alta, y sin ella no hay alta.
+    expect((await login('pwd@test.invalid', 'joseperez')).response.statusCode).toBe(401)
+    expect((await login('pwd@test.invalid', 'test-password-123')).response.statusCode).toBe(200)
+    const withoutPassword = await app.inject({
+      method: 'POST',
+      url: '/api/database/tables/alumnos/rows',
+      headers: authHeaders(adminCookie),
+      payload: { fecha_ingreso: '2092-01-01', nombre: 'Sin Clave', correo_electronico: 'sinclave@test.invalid' },
+    })
+    expect(withoutPassword.statusCode).toBe(400)
+    expect(withoutPassword.json().message).toBe('Indica una contraseña inicial para el alumno.')
 
     const tooShort = await app.inject({
       method: 'PUT',
@@ -296,7 +331,7 @@ describe('auth and backwards-compatible database API', () => {
       payload: { password_hash: 'nueva-clave-1' },
     })
     expect(changed.statusCode).toBe(200)
-    expect((await login('pwd@test.invalid', 'joseperez')).response.statusCode).toBe(401)
+    expect((await login('pwd@test.invalid', 'test-password-123')).response.statusCode).toBe(401)
     expect((await login('pwd@test.invalid', 'nueva-clave-1')).response.statusCode).toBe(200)
 
     const { cookie: instructorCookie } = await login('instructor@test.invalid')
@@ -427,6 +462,37 @@ describe('auth and backwards-compatible database API', () => {
     } finally {
       config.clientIpHeader = previous
     }
+  })
+
+  it('counts requests per signed-in person, not per shared network', async () => {
+    // Cuentas propias: agotar el cupo de las compartidas afectaría a las pruebas siguientes.
+    const hash = await bcrypt.hash('test-password-123', 4)
+    for (const email of ['cupo.uno@test.invalid', 'cupo.dos@test.invalid']) {
+      await pool.query(`
+        INSERT INTO alumnos (fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+        SELECT CURRENT_DATE, TRUE, id_grado, id_estilo_principal, $1, $2, 'Cupo test'
+        FROM alumnos WHERE correo_electronico = 'student@test.invalid'
+      `, [email, hash])
+    }
+    const { cookie: student } = await login('cupo.uno@test.invalid')
+    const { cookie: neighbour } = await login('cupo.dos@test.invalid')
+    // Todos desde la misma IP, como una familia detrás del mismo router.
+    const sameNetwork = '203.0.113.77'
+    const participation = (cookie: string | undefined, method: 'POST' | 'DELETE') => app.inject({
+      method,
+      url: '/api/calendar/events/999999999/participation',
+      remoteAddress: sameNetwork,
+      headers: authHeaders(cookie),
+      ...(method === 'POST' ? { payload: {} } : {}),
+    })
+
+    // Apuntarse (y, aparte, «No puedo ir») tiene un cupo de 30 por minuto y persona.
+    for (let i = 0; i < 30; i += 1) expect((await participation(student, 'POST')).statusCode).not.toBe(429)
+    expect((await participation(student, 'POST')).statusCode).toBe(429)
+    // La otra persona de la misma red sigue con su cupo entero.
+    expect((await participation(neighbour, 'POST')).statusCode).not.toBe(429)
+    // Y quien entra sin sesión desde esa red tampoco queda bloqueado.
+    expect((await app.inject({ url: '/api/auth/me', remoteAddress: sameNetwork })).statusCode).not.toBe(429)
   })
 
   it('accepts a password typed with surrounding spaces, as it was stored trimmed', async () => {
@@ -657,7 +723,7 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2093-02-30', activo: true, nombre: 'Fecha imposible', id_grado: ids.grade, id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2093-02-30', activo: true, nombre: 'Fecha imposible', id_grado: ids.grade, id_estilo_principal: ids.style },
     })
     expect(course.statusCode).toBe(400)
   })
@@ -671,7 +737,7 @@ describe('auth and backwards-compatible database API', () => {
       method: 'POST',
       url: '/api/database/tables/alumnos/rows',
       headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: code, ...extra },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: code, ...extra },
     })
     // Estilo y grado son opcionales al crear el alumno.
     const bare = await createStudent('TEST-BARE', {})
@@ -780,7 +846,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Instructor asignado', es_instructor: true, id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Instructor asignado', es_instructor: true, id_estilo_principal: ids.style },
     })
     expect(created.statusCode).toBe(200)
     const studentId = created.json().id_alumno
@@ -859,7 +925,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Instructor participante', es_instructor: true },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Instructor participante', es_instructor: true },
     })
     expect(created.statusCode).toBe(200)
     const studentId = created.json().id_alumno
@@ -885,7 +951,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Instructor para borrar', es_instructor: true, id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Instructor para borrar', es_instructor: true, id_estilo_principal: ids.style },
     })
     expect(created.statusCode).toBe(200)
     const studentId = created.json().id_alumno
@@ -967,7 +1033,7 @@ describe('auth and backwards-compatible database API', () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
-      payload: { fecha_ingreso: '2092-01-01', nombre: 'Testigo para borrar', id_estilo_principal: ids.style },
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Testigo para borrar', id_estilo_principal: ids.style },
     })
     expect(created.statusCode).toBe(200)
     const witnessId = created.json().id_alumno
@@ -1195,6 +1261,62 @@ describe('auth and backwards-compatible database API', () => {
     await pool.query(`INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)`, [ids.student, pendingForm])
     expect((await pool.query('SELECT count(*) FROM alumno_forma_progreso WHERE id_alumno = $1', [ids.student])).rows[0].count).toBe('0')
     await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [ids.student, pendingForm])
+  })
+
+  it('lists students ready for exam (admin, instructors and the student) and lets only the admin register known forms in bulk', async () => {
+    const forms = await pool.query<{ id_forma: number }>(`
+      INSERT INTO formas (id_estilo, nombre) VALUES ($1, 'Forma de examen'), ($1, 'Forma extra uno'), ($1, 'Forma extra dos')
+      RETURNING id_forma
+    `, [ids.style])
+    const [examForm, extraOne, extraTwo] = forms.rows.map((row) => String(row.id_forma)) as [string, string, string]
+    const nextGrade = await pool.query<{ id_grado: number }>(`
+      INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo) VALUES ('Test siguiente', 102, 'Negro', $1) RETURNING id_grado
+    `, [ids.style])
+    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE)`, [ids.grade, examForm])
+
+    const { cookie: adminCookie } = await login('admin@test.invalid')
+    const { cookie: instructorCookie } = await login('instructor2@test.invalid')
+    const { cookie: studentCookie } = await login('student@test.invalid')
+    const ready = (cookie?: string) => app.inject({ url: '/api/database/students/exam-ready', headers: cookie ? authHeaders(cookie) : {} })
+    const mine = () => app.inject({ url: '/api/me/exam', headers: authHeaders(studentCookie) })
+    const isListed = async (cookie?: string) => (await ready(cookie)).json().some((row: { id_alumno: string }) => row.id_alumno === String(ids.student))
+    const register = (cookie: string | undefined, payload: unknown) => app.inject({
+      method: 'POST', url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(cookie), payload: payload as object,
+    })
+
+    expect((await ready()).statusCode).toBe(401)
+    expect((await ready(studentCookie)).statusCode).toBe(403)
+    // Con la forma obligatoria a medias, todavía no está listo.
+    await pool.query(`INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje) VALUES ($1, $2, 75)`, [ids.student, examForm])
+    expect(await isListed(adminCookie)).toBe(false)
+    expect((await mine()).json()).toEqual({ nextGrade: null })
+
+    await pool.query(`UPDATE alumno_forma_progreso SET porcentaje = 100 WHERE id_alumno = $1 AND id_forma = $2`, [ids.student, examForm])
+    expect(await isListed(instructorCookie)).toBe(true)
+    expect((await ready(adminCookie)).json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id_alumno: String(ids.student), grado: 'Test cintura', id_grado_siguiente: String(nextGrade.rows[0]!.id_grado), grado_siguiente: 'Test siguiente' }),
+    ]))
+    expect((await mine()).json()).toEqual({ nextGrade: 'Test siguiente' })
+
+    expect((await register(instructorCookie, { formIds: [examForm], learnedOn: '2091-05-01' })).statusCode).toBe(403)
+    expect((await register(studentCookie, { formIds: [examForm], learnedOn: '2091-05-01' })).statusCode).toBe(403)
+    expect((await register(adminCookie, { formIds: [], learnedOn: '2091-05-01' })).statusCode).toBe(400)
+    expect((await register(adminCookie, { formIds: [examForm], learnedOn: '2091-02-31' })).statusCode).toBe(400)
+    expect((await register(adminCookie, { formIds: ['999999999'], learnedOn: '2091-05-01' })).statusCode).toBe(404)
+
+    // Sabida también cuenta: sigue listo, y su avance desaparece.
+    const added = await register(adminCookie, { formIds: [examForm], learnedOn: '2091-05-01' })
+    expect(added.json()).toEqual({ added: [examForm], alreadyKnown: [] })
+    expect(await isListed(adminCookie)).toBe(true)
+    expect((await pool.query('SELECT count(*) FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [ids.student, examForm])).rows[0].count).toBe('0')
+
+    // Varias de una vez; las que ya sabía no se duplican.
+    const bulk = await register(adminCookie, { formIds: [extraOne, extraTwo, examForm], learnedOn: '2091-05-02' })
+    expect(bulk.json()).toEqual({ added: expect.arrayContaining([extraOne, extraTwo]), alreadyKnown: [examForm] })
+
+    await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [ids.student, [examForm, extraOne, extraTwo]])
+    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, examForm])
+    await pool.query('DELETE FROM grados WHERE id_grado = $1', [nextGrade.rows[0]!.id_grado])
   })
 
   it('changes only the authenticated account password after checking the current password', async () => {
@@ -2467,6 +2589,45 @@ describe('agenda API', () => {
     expect(invalid.statusCode).toBe(400)
   })
 
+  it('tells whether the viewer has ever joined a series, to ask about the whole series only the first time', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie('student@test.invalid')
+    const rule = await app.inject({
+      method: 'POST',
+      url: '/api/calendar/recurring-rules',
+      headers: authHeaders(adminCookie),
+      payload: {
+        courseId: ids.habitualCourse, instructorId: ids.instructor, roomId: ids.secondRoom,
+        weekdays: [2], startTime: '06:00', endTime: '06:30', startsOn: '2097-03-01', endsOn: '2097-03-31',
+      },
+    })
+    expect(rule.statusCode).toBe(201)
+    const ruleId = Number(rule.json().rules[0].id_horario_recurrente)
+    const occurrences = async () => (await app.inject({
+      url: '/api/calendar/events?from=2097-03-01T00:00&to=2097-03-31T23:59', headers: authHeaders(studentCookie),
+    })).json().filter((event: { id_horario_recurrente: number | null }) => Number(event.id_horario_recurrente) === ruleId)
+    try {
+      const before = await occurrences()
+      expect(before.length).toBeGreaterThan(2)
+      expect(before.every((event: { serie_conocida: boolean }) => event.serie_conocida === false)).toBe(true)
+
+      const joined = await app.inject({
+        method: 'POST',
+        url: `/api/calendar/events/${before[1].id_curso_agendado}/participation`,
+        headers: authHeaders(studentCookie),
+        payload: { scope: 'occurrence', role: 'ALUMNO' },
+      })
+      expect(joined.statusCode).toBe(200)
+
+      const after = await occurrences()
+      expect(after.every((event: { serie_conocida: boolean }) => event.serie_conocida === true)).toBe(true)
+      // Solo se apuntó a esa fecha, no a la serie.
+      expect(after.find((event: { id_curso_agendado: number }) => event.id_curso_agendado === before[1].id_curso_agendado).mi_participacion).toEqual({ rol: 'ALUMNO', serie: false })
+    } finally {
+      await app.inject({ method: 'POST', url: `/api/calendar/recurring-rules/${ruleId}/cancel`, headers: authHeaders(adminCookie) })
+    }
+  })
+
   it('manages event participants, capacity, series sign-ups and attendee visibility', async () => {
     // El administrador ya agotó sus intentos de login en esta ventana; se reutiliza su última sesión.
     const adminCookie = latestAdminCookie
@@ -2701,6 +2862,9 @@ describe('agenda API', () => {
 describe('student forms on grade changes', () => {
   it('adds prior mandatory forms on assignment and preserves forms manually removed by instructors', async () => {
     const suffix = randomUUID().slice(0, 8)
+    // Estilo propio: las formas obligatorias de los grados de otras pruebas no deben contar aquí.
+    const ownStyle = await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo formas ${suffix}`])
+    const styleId = ownStyle.rows[0]!.id_estilo
     const maximumOrder = await pool.query<{ next_order: number }>(
       'SELECT COALESCE(MAX(orden_grado), 0) + 1 AS next_order FROM grados',
     )
@@ -2714,7 +2878,7 @@ describe('student forms on grade changes', () => {
       `Auto medio ${suffix}`, firstOrder + 1,
       `Auto superior ${suffix}`, firstOrder + 2,
       `Auto avanzado ${suffix}`, firstOrder + 3,
-      ids.style,
+      styleId,
     ])
     const lowerGrade = grades.rows.find((grade) => grade.orden_grado === firstOrder)!
     const middleGrade = grades.rows.find((grade) => grade.orden_grado === firstOrder + 1)!
@@ -2724,7 +2888,7 @@ describe('student forms on grade changes', () => {
       INSERT INTO formas (id_estilo, nombre)
       VALUES ($1, $2), ($1, $3), ($1, $4), ($1, $5), ($1, $6)
       RETURNING id_forma, nombre
-    `, [ids.style, `Forma inferior ${suffix}`, `Forma opcional ${suffix}`, `Forma media ${suffix}`, `Forma superior ${suffix}`, `Forma avanzada ${suffix}`])
+    `, [styleId, `Forma inferior ${suffix}`, `Forma opcional ${suffix}`, `Forma media ${suffix}`, `Forma superior ${suffix}`, `Forma avanzada ${suffix}`])
     const lowerForm = Number(forms.rows.find((form) => form.nombre === `Forma inferior ${suffix}`)!.id_forma)
     const optionalForm = Number(forms.rows.find((form) => form.nombre === `Forma opcional ${suffix}`)!.id_forma)
     const middleForm = Number(forms.rows.find((form) => form.nombre === `Forma media ${suffix}`)!.id_forma)
@@ -2744,8 +2908,9 @@ describe('student forms on grade changes', () => {
         fecha_ingreso: '2092-01-01',
         nombre: `Alumno manual ${suffix}`,
         id_grado: middleGrade.id_grado,
-        id_estilo_principal: ids.style,
+        id_estilo_principal: styleId,
         correo_electronico: `manual-${suffix}@test.invalid`,
+        password_hash: 'test-password-123',
       },
     })
     expect(created.statusCode).toBe(200)
@@ -2943,7 +3108,9 @@ describe('database migration runner', () => {
 
       await legacyPool.query('DROP TRIGGER trg_alumnos_correo_instructor ON alumnos')
       await legacyPool.query('ALTER TABLE instructores ALTER COLUMN id_alumno DROP NOT NULL')
-      await legacyPool.query('DELETE FROM node_schema_history WHERE version IN (43, 44)')
+      // Simula una base anterior a V43/V44: entonces aún tenía el número de matrícula, que quitó V46.
+      await legacyPool.query('ALTER TABLE alumnos ADD COLUMN numero_matricula VARCHAR(20) UNIQUE')
+      await legacyPool.query('DELETE FROM node_schema_history WHERE version IN (43, 44, 46)')
       const orphan = await legacyPool.query<{ id_instructor: string }>(`
         INSERT INTO instructores (nombre, activo) VALUES ('Instructor sin cuenta', TRUE) RETURNING id_instructor::text
       `)
@@ -2955,7 +3122,7 @@ describe('database migration runner', () => {
       const studentId = (await legacyPool.query<{ id_alumno: string }>('SELECT id_alumno::text FROM instructores WHERE id_instructor = $1', [instructor.rows[0]!.id_instructor])).rows[0]!.id_alumno
       await legacyPool.query("INSERT INTO participaciones_evento (id_alumno, id_curso_agendado, rol) VALUES ($1, $2, 'ALUMNO')", [studentId, hidden.rows[0]!.id_curso_agendado])
       const corrected = await migrateDatabase(legacyPool)
-      expect(corrected.migrationsExecuted).toBe(2)
+      expect(corrected.migrationsExecuted).toBe(3)
       expect((await legacyPool.query('SELECT 1 FROM cursos_agendados WHERE id_curso_agendado = $1', [hidden.rows[0]!.id_curso_agendado])).rowCount).toBe(0)
       const linked = await legacyPool.query(`
         SELECT a.es_instructor, a.correo_electronico, a.password_hash

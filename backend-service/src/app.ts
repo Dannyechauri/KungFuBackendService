@@ -11,7 +11,7 @@ import { config, getSessionKey } from './config.js'
 import { ApiError } from './errors.js'
 import { migrateDatabase } from './db/migrate.js'
 import { Roles, type AccountRole } from './domain/auth.js'
-import { authRoutes } from './routes/auth.js'
+import { authRoutes, SESSION_SECONDS } from './routes/auth.js'
 import { databaseRoutes } from './routes/database.js'
 import { calendarRoutes } from './routes/calendar.js'
 import { meRoutes } from './routes/me.js'
@@ -35,10 +35,18 @@ export async function createApp({ pool, runMigrations = config.nodeEnv !== 'prod
     bodyLimit: 1_048_576,
   })
 
+  // Cupo por persona: con sesión cuenta el usuario (aunque cambie de dispositivo
+  // o comparta red con otros); sin sesión, la IP. Va en preHandler para que la
+  // sesión ya esté resuelta (los hooks de ruta corren tras los de la app).
   await app.register(rateLimit, {
     max: 300,
     timeWindow: '1 minute',
-    keyGenerator: (request) => clientIp(request),
+    hook: 'preHandler',
+    keyGenerator: (request) => {
+      const user = request.currentUser
+      if (user) return `${user.role === Roles.ADMIN ? 'admin' : 'alumno'}:${user.userId}`
+      return `ip:${clientIp(request)}`
+    },
   })
 
   await app.register(cors, {
@@ -50,13 +58,15 @@ export async function createApp({ pool, runMigrations = config.nodeEnv !== 'prod
   await app.register(secureSession, {
     key: getSessionKey(),
     cookieName: 'wushu_session',
-    expiry: 12 * 60 * 60,
+    // Tope del cifrado de la cookie; la duración real de cada sesión la marca
+    // api_sessions.expires_at (1 mes en el navegador, 3 meses en la app instalada).
+    expiry: SESSION_SECONDS.installedApp,
     cookie: {
       path: '/',
       httpOnly: true,
       sameSite: 'lax',
       secure: config.secureCookies,
-      maxAge: 12 * 60 * 60,
+      maxAge: SESSION_SECONDS.browser,
     },
   })
 
