@@ -185,7 +185,51 @@ export async function assignElective(pool: Pool, studentId: number, gradeId: num
   } catch (error) {
     translateRuleError(error)
   }
+  await noteCurriculumIfComplete(pool, studentId, gradeId)
   return { gradeId, formId, status: 'APROBADA' as const }
+}
+
+/**
+ * Si ya no le falta ninguna optativa de los cinturones superados (todas aceptadas), deja el aviso de
+ * «currículum completo» para que lo vea una vez. Solo se llama tras aceptar o poner una de esas.
+ */
+async function noteCurriculumIfComplete(pool: Pool, studentId: number, gradeId: number) {
+  await pool.query(`
+    INSERT INTO avisos_curriculo_completo (id_alumno)
+    SELECT a.id_alumno
+    FROM alumnos a
+    JOIN grados actual ON actual.id_grado = a.id_grado
+    JOIN grados aceptada ON aceptada.id_grado = $2
+    WHERE a.id_alumno = $1
+      -- Lo aceptado es de un cinturón ya superado y había optativas que completar en esos cinturones.
+      AND aceptada.orden_grado < actual.orden_grado
+      AND EXISTS (
+        SELECT 1 FROM grados g
+        WHERE g.id_estilo = actual.id_estilo AND g.orden_grado < actual.orden_grado AND g.formas_optativas > 0
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM grados g
+        WHERE g.id_estilo = actual.id_estilo
+          AND g.orden_grado < actual.orden_grado
+          AND g.formas_optativas > (
+            SELECT count(*) FROM alumno_forma_optativa o
+            WHERE o.id_alumno = a.id_alumno AND o.id_grado = g.id_grado AND o.estado = 'APROBADA'
+          )
+      )
+    ON CONFLICT (id_alumno) DO NOTHING
+  `, [studentId, gradeId])
+}
+
+/** Si el alumno tiene pendiente de ver el aviso de currículum completo. */
+export async function hasCurriculumNotice(pool: Pool, studentId: number) {
+  const result = await pool.query('SELECT 1 FROM avisos_curriculo_completo WHERE id_alumno = $1 AND fecha_confirmacion IS NULL', [studentId])
+  return Boolean(result.rowCount)
+}
+
+export async function acknowledgeCurriculumNotice(pool: Pool, studentId: number) {
+  await pool.query('UPDATE avisos_curriculo_completo SET fecha_confirmacion = CURRENT_TIMESTAMP WHERE id_alumno = $1 AND fecha_confirmacion IS NULL', [studentId])
+  return { acknowledged: true }
 }
 
 /** El admin acepta una petición pendiente. */
@@ -197,6 +241,7 @@ export async function approveElective(pool: Pool, studentId: number, formId: num
     RETURNING id_grado::text
   `, [studentId, formId])
   if (!result.rows[0]) throw new ApiError(404, 'No hay ninguna petición pendiente de esa optativa.')
+  await noteCurriculumIfComplete(pool, studentId, Number(result.rows[0].id_grado))
   return { gradeId: Number(result.rows[0].id_grado), formId, status: 'APROBADA' as const }
 }
 

@@ -1184,9 +1184,11 @@ describe('auth and backwards-compatible database API', () => {
     expect(body.student).not.toHaveProperty('password_hash')
     expect(body.grade).toMatchObject({ id: ids.grade, name: 'Test cintura', style: { id: ids.style, name: 'Estilo test' } })
     expect(body.student.mainStyle).toEqual({ id: ids.style, name: 'Estilo test' })
-    expect(body.knownForms).toEqual([      { id: knownForm, name: 'Forma perfil sabida', description: 'Primera forma', style: 'Estilo test', learnedOn: '2091-03-04' },
+    // Cada forma sabida lleva el cinturón al que pertenece (currículum marcial).
+    expect(body.knownForms).toEqual([      { id: knownForm, name: 'Forma perfil sabida', description: 'Primera forma', style: 'Estilo test', learnedOn: '2091-03-04', belt: { id: ids.grade, name: 'Test cintura', order: 101, beltColor: 'Negro', kind: 'obligatoria' } },
     ])
     expect(adminKnownForms.json()).toHaveLength(body.knownForms.length)
+    expect(adminKnownForms.json()[0]).toMatchObject({ cinturon_nombre: 'Test cintura', cinturon_tipo: 'obligatoria' })
     expect(adminKnownForms.json().map((form: { id_forma: string }) => Number(form.id_forma)))
       .toEqual(body.knownForms.map((form: { id: number }) => form.id))
     expect(body.gradeForms).toEqual([
@@ -3128,6 +3130,9 @@ describe('elective forms per student', () => {
     expect((await approve(s.foreignOne, adminCookie)).json()).toMatchObject({ gradeId: s.first, formId: s.foreignOne, status: 'APROBADA' })
     expect((await approve(s.foreignOne, adminCookie)).statusCode).toBe(404)
     expect((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, s.foreignOne])).rowCount).toBe(1)
+    // En su currículum marcial sale como optativa del cinturón en que la hizo.
+    const curriculum = (await app.inject({ url: '/api/me/profile', headers: authHeaders(studentCookie) })).json().knownForms
+    expect(curriculum.find((form: { id: number }) => form.id === s.foreignOne)).toMatchObject({ belt: { id: s.first, kind: 'optativa' } })
 
     // Rechazar libera el hueco y el alumno puede pedir otra.
     const rejected = await app.inject({ method: 'DELETE', url: `/api/database/students/${s.student}/electives/${s.freeOwn}`, headers: authHeaders(adminCookie) })
@@ -3137,6 +3142,31 @@ describe('elective forms per student', () => {
 
     // La tabla no se puede tocar desde el modo avanzado.
     expect((await app.inject({ url: '/api/database/tables/alumno_forma_optativa/rows', headers: authHeaders(adminCookie) })).statusCode).toBe(403)
+  })
+
+  it('shows a one-time «curriculum complete» notice when the last missing past-belt elective is accepted', async () => {
+    const s = await electiveScenario()
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = ANY($1::bigint[])', [[s.first, s.second, s.current]])
+    const studentCookie = await sessionCookie(s.email)
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const notice = async () => (await app.inject({ url: '/api/me/curriculum-notice', headers: authHeaders(studentCookie) })).json()
+    const ask = (gradeId: number, formId: number) => app.inject({ method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId, formId } })
+    const approve = (formId: number) => app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives/${formId}/approve`, headers: authHeaders(adminCookie) })
+
+    // Una optativa del cinturón actual no completa nada de los anteriores.
+    await app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives`, headers: authHeaders(adminCookie), payload: { gradeId: s.current, formId: s.foreignThree } })
+    expect(await notice()).toEqual({ complete: false })
+
+    await ask(s.first, s.foreignOne)
+    await ask(s.second, s.foreignTwo)
+    await approve(s.foreignOne)
+    // Aún falta el segundo cinturón: sin aviso.
+    expect(await notice()).toEqual({ complete: false })
+    await approve(s.foreignTwo)
+    expect(await notice()).toEqual({ complete: true })
+    expect((await app.inject({ method: 'POST', url: '/api/me/curriculum-notice/acknowledge', headers: authHeaders(studentCookie) })).statusCode).toBe(200)
+    // Una vez visto, no vuelve a salir.
+    expect(await notice()).toEqual({ complete: false })
   })
 
   it('lets only the admin set current-belt electives and counts them for exam readiness and the profile', async () => {
