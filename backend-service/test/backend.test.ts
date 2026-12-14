@@ -3203,6 +3203,89 @@ describe('elective forms per student', () => {
   })
 })
 
+describe('wushu and non-wushu users', () => {
+  it('starts every account as wushu and hides the martial curriculum from non-wushu users without deleting it', async () => {
+    const suffix = randomUUID().slice(0, 8)
+    const style = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo tipo ${suffix}`])).rows[0]!.id_estilo)
+    const [current, next] = (await pool.query<{ id_grado: number }>(`
+      INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo, formas_optativas)
+      VALUES ($1, 1, 'Blanco', $3, 0), ($2, 2, 'Amarillo', $3, 0) RETURNING id_grado
+    `, [`Tipo actual ${suffix}`, `Tipo siguiente ${suffix}`, style])).rows.map((row) => Number(row.id_grado)) as [number, number]
+    const form = Number((await pool.query<{ id_forma: number }>('INSERT INTO formas (id_estilo, nombre) VALUES ($1, $2) RETURNING id_forma', [style, `Forma tipo ${suffix}`])).rows[0]!.id_forma)
+    await pool.query('INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE)', [current, form])
+    const email = `tipo-${suffix}@test.invalid`
+    const passwordHash = await bcrypt.hash('test-password-123', 4)
+    const student = Number((await pool.query<{ id_alumno: number }>(`
+      INSERT INTO alumnos (fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+      VALUES (CURRENT_DATE, TRUE, $1, $2, $3, $4, $5) RETURNING id_alumno
+    `, [current, style, email, passwordHash, `Alumno tipo ${suffix}`])).rows[0]!.id_alumno)
+    await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)', [student, form])
+    await pool.query("INSERT INTO avisos_ascenso (id_alumno, grado_anterior, grado_nuevo, orden_anterior, orden_nuevo) VALUES ($1, 'Antes', 'Después', 0, 1)", [student])
+
+    // Por defecto, wushu: todo igual que antes.
+    expect((await pool.query('SELECT count(*)::int AS n FROM alumnos WHERE NOT es_wushu')).rows[0].n).toBe(0)
+    const studentCookie = await sessionCookie(email)
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const profile = async () => (await app.inject({ url: '/api/me/profile', headers: authHeaders(studentCookie) })).json()
+    const isReady = async () => (await listExamReadyFor(adminCookie)).some((row: { id_alumno: string }) => row.id_alumno === String(student))
+    const setWushu = (value: boolean) => app.inject({
+      method: 'PUT', url: `/api/database/tables/alumnos/rows/${student}`, headers: authHeaders(adminCookie), payload: { es_wushu: value },
+    })
+    expect(await profile()).toMatchObject({ student: { wushu: true }, grade: { id: current }, knownForms: [expect.objectContaining({ id: form })] })
+    expect(await isReady()).toBe(true)
+    expect((await app.inject({ url: '/api/me/promotions', headers: authHeaders(studentCookie) })).json()).toHaveLength(1)
+
+    // El alumno no puede cambiarse el tipo; el admin sí.
+    expect((await app.inject({
+      method: 'PUT', url: `/api/database/tables/alumnos/rows/${student}`, headers: authHeaders(studentCookie), payload: { es_wushu: false },
+    })).statusCode).toBe(403)
+    expect((await setWushu(false)).statusCode).toBe(200)
+
+    // No wushu: sin cinturón, formas, avisos de examen ni de ascenso, ni avance u optativas.
+    expect(await profile()).toMatchObject({ student: { wushu: false }, grade: null, knownForms: [], gradeForms: [] })
+    expect(await isReady()).toBe(false)
+    expect((await app.inject({ url: '/api/me/exam', headers: authHeaders(studentCookie) })).json()).toEqual({ nextGrade: null })
+    expect((await app.inject({ url: '/api/me/promotions', headers: authHeaders(studentCookie) })).json()).toEqual([])
+    expect((await app.inject({ url: '/api/performance/forms', headers: authHeaders(studentCookie) })).json()).toEqual([])
+    const hidden = await app.inject({ url: '/api/me/electives', headers: authHeaders(studentCookie) })
+    expect(hidden.statusCode).toBe(403)
+    // El tipo no se nombra al usuario.
+    expect(hidden.json().message).not.toMatch(/wushu/iu)
+    expect((await app.inject({ url: `/api/me/electives/candidates?gradeId=${current}`, headers: authHeaders(studentCookie) })).statusCode).toBe(403)
+    expect((await app.inject({
+      method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId: current, formId: form },
+    })).statusCode).toBe(403)
+    expect((await app.inject({
+      method: 'PUT', url: `/api/me/forms/${form}/progress`, headers: authHeaders(studentCookie), payload: { percent: 10 },
+    })).statusCode).toBe(403)
+
+    // Nada se ha borrado: al volver a ser wushu, reaparece tal cual.
+    expect((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [student, form])).rowCount).toBe(1)
+    expect((await setWushu(true)).statusCode).toBe(200)
+    expect(await profile()).toMatchObject({ student: { wushu: true }, grade: { id: current }, knownForms: [expect.objectContaining({ id: form })] })
+    expect(await isReady()).toBe(true)
+  })
+
+  it('lets instructors inherit the type from their own account', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const instructorCookie = await sessionCookie('instructor2@test.invalid')
+    await app.inject({
+      method: 'PUT', url: `/api/database/tables/alumnos/rows/${ids.secondInstructorStudent}`, headers: authHeaders(adminCookie), payload: { es_wushu: false },
+    })
+    const profile = (await app.inject({ url: '/api/me/profile', headers: authHeaders(instructorCookie) })).json()
+    expect(profile).toMatchObject({ student: { wushu: false }, grade: null, instructor: expect.objectContaining({ id: ids.secondInstructor }) })
+    // Sigue siendo instructor: puede consultar las fichas de los alumnos como siempre, pero el tipo
+    // wushu / no wushu es solo para el admin y no le llega.
+    expect((await app.inject({ url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(instructorCookie) })).statusCode).toBe(200)
+    const students = (await app.inject({ url: '/api/database/tables/alumnos/rows', headers: authHeaders(instructorCookie) })).json()
+    expect(students.length).toBeGreaterThan(0)
+    expect(students.some((row: Record<string, unknown>) => 'es_wushu' in row)).toBe(false)
+    const adminStudents = (await app.inject({ url: '/api/database/tables/alumnos/rows', headers: authHeaders(adminCookie) })).json()
+    expect(adminStudents.every((row: Record<string, unknown>) => typeof row.es_wushu === 'boolean')).toBe(true)
+    await pool.query('UPDATE alumnos SET es_wushu = TRUE WHERE id_alumno = $1', [ids.secondInstructorStudent])
+  })
+})
+
 describe('database migration runner', () => {
   it('is safe to call on every backend start', async () => {
     if (!pool) throw new Error('Test database pool has not been initialized.')

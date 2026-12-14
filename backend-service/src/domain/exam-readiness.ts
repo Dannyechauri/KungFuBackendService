@@ -14,7 +14,8 @@ export type ExamReadyStudent = {
  * le han omitido) y sus optativas aprobadas de ese grado están sabidas o al 100 %, tiene al menos
  * tantas optativas aprobadas como pide el grado, y hay un grado siguiente en su estilo. Al aprobar,
  * el admin le sube de grado y la base de datos registra esas formas como sabidas. Con 0 optativas
- * (el valor de partida) el resultado es el mismo que antes de existir las optativas.
+ * (el valor de partida) el resultado es el mismo que antes de existir las optativas. Solo cuentan los
+ * usuarios wushu: los demás no siguen el sistema de cinturones.
  */
 export async function listExamReady(pool: Pool, studentId?: number): Promise<ExamReadyStudent[]> {
   const result = await pool.query<ExamReadyStudent>(`
@@ -22,14 +23,14 @@ export async function listExamReady(pool: Pool, studentId?: number): Promise<Exa
       SELECT a.id_alumno, gf.id_forma, FALSE AS optativa
       FROM alumnos a
       JOIN grado_forma gf ON gf.id_grado = a.id_grado AND NOT gf.es_opcional
-      WHERE a.activo
+      WHERE a.activo AND a.es_wushu
         AND ($1::bigint IS NULL OR a.id_alumno = $1)
         AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida o WHERE o.id_alumno = a.id_alumno AND o.id_forma = gf.id_forma)
       UNION
       SELECT a.id_alumno, o.id_forma, TRUE AS optativa
       FROM alumnos a
       JOIN alumno_forma_optativa o ON o.id_alumno = a.id_alumno AND o.id_grado = a.id_grado AND o.estado = 'APROBADA'
-      WHERE a.activo
+      WHERE a.activo AND a.es_wushu
         AND ($1::bigint IS NULL OR a.id_alumno = $1)
     ), required AS (
       SELECT r.id_alumno, r.id_forma, r.optativa,

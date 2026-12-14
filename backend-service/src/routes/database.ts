@@ -49,7 +49,8 @@ const instructorReadableTables = new Set([
 ])
 // Datos personales de los alumnos que solo ve el administrador.
 const instructorHiddenColumns: Record<string, ReadonlySet<string>> = {
-  alumnos: new Set(['correo_electronico', 'fecha_nacimiento']),
+  // El tipo wushu / no wushu es solo para la gestión del admin; no se muestra a nadie más.
+  alumnos: new Set(['correo_electronico', 'fecha_nacimiento', 'es_wushu']),
 }
 
 function hiddenColumnsFor(user: SessionUser | null, tableName: string): ReadonlySet<string> {
