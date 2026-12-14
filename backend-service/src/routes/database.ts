@@ -9,6 +9,7 @@ import {
   approveElective, assignElective, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective,
 } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
+import { seesClassFully, viewerIsWushu } from '../agenda/calendar-service.js'
 import { ApiError } from '../errors.js'
 import {
   calendarActor,
@@ -51,6 +52,8 @@ const instructorReadableTables = new Set([
 const instructorHiddenColumns: Record<string, ReadonlySet<string>> = {
   // El tipo wushu / no wushu es solo para la gestión del admin; no se muestra a nadie más.
   alumnos: new Set(['correo_electronico', 'fecha_nacimiento', 'es_wushu']),
+  // La visibilidad de los cursos también es una decisión del admin.
+  cursos: new Set(['visibilidad']),
 }
 
 function hiddenColumnsFor(user: SessionUser | null, tableName: string): ReadonlySet<string> {
@@ -704,6 +707,22 @@ function defaultEndAt(value: string) {
   return `${wallClock.toISOString().slice(0, 19)}`
 }
 
+// En Datos, un instructor tampoco ve el detalle de las clases y horarios que su tipo no puede ver
+// completos (visibilidad del curso): quedan el curso y las horas, sin instructor, sala ni descripción.
+const restrictedClassTables = new Set(['cursos_agendados', 'horarios_recurrentes'])
+async function withoutRestrictedClassDetails(pool: Pool, user: SessionUser | null, tableName: string, rows: Row[]) {
+  if (!user || user.role !== Roles.INSTRUCTOR || !restrictedClassTables.has(tableName) || !rows.length) return rows
+  const courses = await pool.query<{ id_curso: string; visibilidad: string }>('SELECT id_curso::text, visibilidad FROM cursos')
+  const visibility = new Map(courses.rows.map((course) => [course.id_curso, course.visibilidad]))
+  const viewer = { role: user.role, studentId: user.studentId ?? null, userId: user.userId, instructorId: user.instructorId ?? null }
+  const wushu = await viewerIsWushu(pool, viewer.studentId)
+  return rows.map((row) => {
+    const target = { visibilidad: visibility.get(String(row.id_curso)), id_instructor: row.id_instructor, creador_rol: (row.creador_rol as string | null) ?? null, creador_id: (row.creador_id as string | number | null) ?? null }
+    if (seesClassFully(target, viewer, wushu)) return row
+    return { ...row, id_instructor: null, id_sala: null, descripcion: null, limite_participantes: null }
+  })
+}
+
 const readLimit = { config: { rateLimit: { max: 150, timeWindow: '1 minute' } } }
 const writeLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }
 
@@ -980,7 +999,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       const filter = tableName === 'cursos_agendados' ? ' WHERE NOT oculto_calendario' : ''
       const result = await pool.query<Row>(`SELECT * FROM ${quoteIdentifier(tableName)}${filter}${order} LIMIT $1`, [limit])
       const hidden = hiddenColumnsFor(user, tableName)
-      return result.rows.map((row) => withoutColumns(withoutPasswordHash(row), hidden))
+      const rows = await withoutRestrictedClassDetails(pool, user, tableName, result.rows)
+      return rows.map((row) => withoutColumns(withoutPasswordHash(row), hidden))
     },
   )
 

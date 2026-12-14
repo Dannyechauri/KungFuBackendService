@@ -3286,6 +3286,86 @@ describe('wushu and non-wushu users', () => {
   })
 })
 
+describe('course visibility by user type', () => {
+  it('shows restricted classes as title and time only, except to the admin and the instructor who teaches them', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie('student@test.invalid')
+    const teacherCookie = await sessionCookie('instructor@test.invalid')
+    const otherInstructorCookie = await sessionCookie('instructor2@test.invalid')
+    const setWushu = (studentId: number, value: boolean) => pool.query('UPDATE alumnos SET es_wushu = $2 WHERE id_alumno = $1', [studentId, value])
+
+    // Solo el admin crea y cambia la visibilidad; por defecto, «Todos».
+    const plain = await app.inject({ method: 'POST', url: '/api/calendar/courses', headers: authHeaders(adminCookie), payload: { nombre: `Curso abierto ${randomUUID().slice(0, 6)}`, tema: 'Kung fu', tipo_curso: 'HABITUAL' } })
+    expect(plain.json()).toMatchObject({ visibilidad: 'TODOS' })
+    const created = await app.inject({ method: 'POST', url: '/api/calendar/courses', headers: authHeaders(adminCookie), payload: { nombre: `Solo wushu ${randomUUID().slice(0, 6)}`, tema: 'Shaolin', tipo_curso: 'HABITUAL', visibilidad: 'WUSHU' } })
+    expect(created.statusCode).toBe(201)
+    const courseId = Number(created.json().id_curso)
+    expect((await app.inject({ method: 'PATCH', url: `/api/calendar/courses/${courseId}`, headers: authHeaders(teacherCookie), payload: { visibilidad: 'TODOS' } })).statusCode).toBe(403)
+    expect((await app.inject({ method: 'PATCH', url: `/api/calendar/courses/${courseId}`, headers: authHeaders(adminCookie), payload: { visibilidad: 'OTRA' } })).statusCode).toBe(400)
+    // Solo el admin recibe la visibilidad de los cursos.
+    const courseFor = async (cookie: string) => (await app.inject({ url: '/api/calendar/courses', headers: authHeaders(cookie) })).json().find((course: { id_curso: string }) => Number(course.id_curso) === courseId)
+    expect(await courseFor(adminCookie)).toMatchObject({ visibilidad: 'WUSHU' })
+    expect(await courseFor(studentCookie)).not.toHaveProperty('visibilidad')
+
+    const event = await app.inject({
+      method: 'POST', url: '/api/calendar/events', headers: authHeaders(adminCookie),
+      payload: { courseId, instructorId: ids.instructor, roomId: ids.primaryRoom, startAt: '2093-03-10T18:00', endAt: '2093-03-10T19:30', description: 'Detalle reservado' },
+    })
+    expect(event.statusCode).toBe(201)
+    const eventId = Number(event.json().id_curso_agendado)
+    await pool.query("UPDATE cursos_agendados SET estado_instructor = 'ACEPTADO' WHERE id_curso_agendado = $1", [eventId])
+    const seen = async (cookie: string) => (await app.inject({ url: '/api/calendar/events?from=2093-03-10T00:00&to=2093-03-11T00:00', headers: authHeaders(cookie) }))
+      .json().find((row: { id_curso_agendado: string }) => Number(row.id_curso_agendado) === eventId)
+    const full = { restringida: false, instructor_nombre: 'Instructor test', sala_nombre: 'Sala Principal', descripcion: 'Detalle reservado' }
+    const restricted = { restringida: true, instructor_nombre: null, id_instructor: null, sala_nombre: null, descripcion: null, asistentes: null, fecha_hora: '2093-03-10T18:00:00', fecha_hora_fin: '2093-03-10T19:30:00' }
+
+    try {
+      // Wushu: completa, y sin saber la visibilidad.
+      expect(await seen(studentCookie)).toMatchObject(full)
+      expect(await seen(studentCookie)).not.toHaveProperty('visibilidad')
+      expect(await seen(adminCookie)).toMatchObject({ ...full, visibilidad: 'WUSHU' })
+
+      // No wushu (alumno o instructor): aparece, pero solo con el título y la hora.
+      await setWushu(ids.student, false)
+      await setWushu(ids.secondInstructorStudent, false)
+      expect(await seen(studentCookie)).toMatchObject(restricted)
+      expect((await seen(studentCookie)).curso_nombre).toBe(created.json().nombre)
+      expect(await seen(otherInstructorCookie)).toMatchObject(restricted)
+      expect((await app.inject({ url: `/api/calendar/events/${eventId}/participants`, headers: authHeaders(otherInstructorCookie) })).statusCode).toBe(403)
+      // Tampoco se puede apuntar.
+      const join = await app.inject({ method: 'POST', url: `/api/calendar/events/${eventId}/participation`, headers: authHeaders(studentCookie), payload: { scope: 'occurrence', role: 'ALUMNO' } })
+      expect(join.statusCode).toBe(403)
+      expect(join.json().message).not.toMatch(/wushu/iu)
+      // En Datos, el instructor tampoco ve el detalle ni la visibilidad.
+      const rows = (await app.inject({ url: '/api/database/tables/cursos_agendados/rows?limit=500', headers: authHeaders(otherInstructorCookie) })).json()
+      expect(rows.find((row: { id_curso_agendado: string }) => Number(row.id_curso_agendado) === eventId)).toMatchObject({ id_instructor: null, id_sala: null, descripcion: null })
+      const courses = (await app.inject({ url: '/api/database/tables/cursos/rows', headers: authHeaders(otherInstructorCookie) })).json()
+      expect(courses.some((row: Record<string, unknown>) => 'visibilidad' in row)).toBe(false)
+
+      // El instructor que la da la ve completa aunque no sea de ese tipo.
+      await setWushu(ids.instructorStudent, false)
+      expect(await seen(teacherCookie)).toMatchObject(full)
+
+      // «Nadie»: título y hora para todos menos el admin y el instructor de la clase.
+      await setWushu(ids.student, true)
+      await app.inject({ method: 'PATCH', url: `/api/calendar/courses/${courseId}`, headers: authHeaders(adminCookie), payload: { visibilidad: 'NADIE' } })
+      expect(await seen(studentCookie)).toMatchObject(restricted)
+      expect(await seen(teacherCookie)).toMatchObject(full)
+      expect(await seen(adminCookie)).toMatchObject({ ...full, visibilidad: 'NADIE' })
+
+      // «Solo no wushu»: al revés.
+      await app.inject({ method: 'PATCH', url: `/api/calendar/courses/${courseId}`, headers: authHeaders(adminCookie), payload: { visibilidad: 'NO_WUSHU' } })
+      expect(await seen(studentCookie)).toMatchObject(restricted)
+      expect(await seen(otherInstructorCookie)).toMatchObject(full)
+    } finally {
+      await setWushu(ids.student, true)
+      await setWushu(ids.secondInstructorStudent, true)
+      await setWushu(ids.instructorStudent, true)
+      await pool.query('DELETE FROM cursos_agendados WHERE id_curso_agendado = $1', [eventId])
+    }
+  })
+})
+
 describe('database migration runner', () => {
   it('is safe to call on every backend start', async () => {
     if (!pool) throw new Error('Test database pool has not been initialized.')
