@@ -3428,6 +3428,8 @@ describe('classes of deactivated instructors', () => {
       const pending = (await app.inject({ url: '/api/database/classes/without-instructor', headers: authHeaders(adminCookie) })).json()
       expect(pending.sessions).toEqual(expect.arrayContaining([expect.objectContaining({ id_curso_agendado: eventId, instructor_anterior: 'Instructor que se va' })]))
       expect(pending.rules).toEqual(expect.arrayContaining([expect.objectContaining({ id_horario_recurrente: ruleId, instructor_anterior: 'Instructor que se va' })]))
+      const rules = (await app.inject({ url: '/api/calendar/recurring-rules', headers: authHeaders(adminCookie) })).json()
+      expect(rules.find((row: { id_horario_recurrente: string }) => String(row.id_horario_recurrente) === ruleId)).toMatchObject({ sin_instructor: true })
       expect((await app.inject({ url: '/api/database/classes/without-instructor', headers: authHeaders(await sessionCookie('instructor2@test.invalid')) })).statusCode).toBe(403)
 
       // Dar de baja la cuenta tiene el mismo efecto; al reactivarlo vuelve su nombre.

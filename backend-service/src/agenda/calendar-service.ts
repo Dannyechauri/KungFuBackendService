@@ -1191,7 +1191,7 @@ export async function cancelRecurringRule(pool: Pool, id: number, actor: Calenda
 export async function listRecurringRules(pool: Pool, actor: CalendarActor) {
   const result = await pool.query(`
     SELECT hr.id_horario_recurrente, hr.id_curso, c.nombre AS curso_nombre,
-           c.tipo_curso, hr.id_instructor, i.nombre AS instructor_nombre,
+           c.tipo_curso, hr.id_instructor, i.nombre AS instructor_nombre, NOT i.activo AS sin_instructor,
            hr.id_sala, s.nombre AS sala_nombre,
            hr.dia_semana, hr.hora_inicio::text, hr.hora_fin::text,
            hr.fecha_inicio::text, hr.fecha_fin::text, hr.activo,
