@@ -3247,7 +3247,10 @@ describe('wushu and non-wushu users', () => {
     expect((await app.inject({ url: '/api/me/exam', headers: authHeaders(studentCookie) })).json()).toEqual({ nextGrade: null })
     expect((await app.inject({ url: '/api/me/promotions', headers: authHeaders(studentCookie) })).json()).toEqual([])
     expect((await app.inject({ url: '/api/performance/forms', headers: authHeaders(studentCookie) })).json()).toEqual([])
-    expect((await app.inject({ url: '/api/me/electives', headers: authHeaders(studentCookie) })).statusCode).toBe(403)
+    const hidden = await app.inject({ url: '/api/me/electives', headers: authHeaders(studentCookie) })
+    expect(hidden.statusCode).toBe(403)
+    // El tipo no se nombra al usuario.
+    expect(hidden.json().message).not.toMatch(/wushu/iu)
     expect((await app.inject({ url: `/api/me/electives/candidates?gradeId=${current}`, headers: authHeaders(studentCookie) })).statusCode).toBe(403)
     expect((await app.inject({
       method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId: current, formId: form },
@@ -3271,8 +3274,14 @@ describe('wushu and non-wushu users', () => {
     })
     const profile = (await app.inject({ url: '/api/me/profile', headers: authHeaders(instructorCookie) })).json()
     expect(profile).toMatchObject({ student: { wushu: false }, grade: null, instructor: expect.objectContaining({ id: ids.secondInstructor }) })
-    // Sigue siendo instructor: puede consultar las fichas de los alumnos como siempre.
+    // Sigue siendo instructor: puede consultar las fichas de los alumnos como siempre, pero el tipo
+    // wushu / no wushu es solo para el admin y no le llega.
     expect((await app.inject({ url: `/api/database/students/${ids.student}/known-forms`, headers: authHeaders(instructorCookie) })).statusCode).toBe(200)
+    const students = (await app.inject({ url: '/api/database/tables/alumnos/rows', headers: authHeaders(instructorCookie) })).json()
+    expect(students.length).toBeGreaterThan(0)
+    expect(students.some((row: Record<string, unknown>) => 'es_wushu' in row)).toBe(false)
+    const adminStudents = (await app.inject({ url: '/api/database/tables/alumnos/rows', headers: authHeaders(adminCookie) })).json()
+    expect(adminStudents.every((row: Record<string, unknown>) => typeof row.es_wushu === 'boolean')).toBe(true)
     await pool.query('UPDATE alumnos SET es_wushu = TRUE WHERE id_alumno = $1', [ids.secondInstructorStudent])
   })
 })

@@ -36,10 +36,11 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     return result.rows[0]?.es_wushu ?? false
   }
 
-  // El currículum marcial (cinturón, formas, avance y optativas) solo es para usuarios wushu.
+  // El currículum marcial (cinturón, formas, avance y optativas) solo es para usuarios wushu. El tipo
+  // no se nombra nunca al usuario: es una decisión de gestión del admin.
   async function requireWushuStudentId(request: Parameters<typeof requireUser>[0]) {
     const studentId = requireStudentId(request)
-    if (!await isWushu(studentId)) throw new ApiError(403, 'El currículum marcial es solo para usuarios de wushu.')
+    if (!await isWushu(studentId)) throw new ApiError(403, 'Esta sección no está disponible para tu cuenta.')
     return studentId
   }
 
