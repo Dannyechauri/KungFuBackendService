@@ -3144,6 +3144,31 @@ describe('elective forms per student', () => {
     expect((await app.inject({ url: '/api/database/tables/alumno_forma_optativa/rows', headers: authHeaders(adminCookie) })).statusCode).toBe(403)
   })
 
+  it('shows a one-time «curriculum complete» notice when the last missing past-belt elective is accepted', async () => {
+    const s = await electiveScenario()
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = ANY($1::bigint[])', [[s.first, s.second, s.current]])
+    const studentCookie = await sessionCookie(s.email)
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const notice = async () => (await app.inject({ url: '/api/me/curriculum-notice', headers: authHeaders(studentCookie) })).json()
+    const ask = (gradeId: number, formId: number) => app.inject({ method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId, formId } })
+    const approve = (formId: number) => app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives/${formId}/approve`, headers: authHeaders(adminCookie) })
+
+    // Una optativa del cinturón actual no completa nada de los anteriores.
+    await app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives`, headers: authHeaders(adminCookie), payload: { gradeId: s.current, formId: s.foreignThree } })
+    expect(await notice()).toEqual({ complete: false })
+
+    await ask(s.first, s.foreignOne)
+    await ask(s.second, s.foreignTwo)
+    await approve(s.foreignOne)
+    // Aún falta el segundo cinturón: sin aviso.
+    expect(await notice()).toEqual({ complete: false })
+    await approve(s.foreignTwo)
+    expect(await notice()).toEqual({ complete: true })
+    expect((await app.inject({ method: 'POST', url: '/api/me/curriculum-notice/acknowledge', headers: authHeaders(studentCookie) })).statusCode).toBe(200)
+    // Una vez visto, no vuelve a salir.
+    expect(await notice()).toEqual({ complete: false })
+  })
+
   it('lets only the admin set current-belt electives and counts them for exam readiness and the profile', async () => {
     const s = await electiveScenario()
     await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = $1', [s.current])

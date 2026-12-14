@@ -4,7 +4,7 @@ import { z } from 'zod'
 
 import { hashPassword, MIN_PASSWORD_LENGTH, passwordMatches } from '../auth/auth-service.js'
 import { requireUser } from '../domain/auth.js'
-import { listElectiveCandidates, listElectiveSlots, requestElective } from '../domain/elective-forms.js'
+import { acknowledgeCurriculumNotice, hasCurriculumNotice, listElectiveCandidates, listElectiveSlots, requestElective } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
 import { knownFormBeltColumns, knownFormBeltJoin, presentKnownFormBelt, type KnownFormBeltRow } from '../domain/known-form-belt.js'
 import { ApiError } from '../errors.js'
@@ -392,6 +392,17 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
   app.get<{ Querystring: { gradeId?: string } }>('/electives/candidates', readLimit, async (request) => {
     const studentId = await requireWushuStudentId(request)
     return listElectiveCandidates(pool, studentId, parseFormId(request.query.gradeId ?? ''))
+  })
+
+  // Aviso único de «currículum marcial completo» (cuando la escuela acepta la última optativa que
+  // faltaba de los cinturones superados). Para quien no sigue los cinturones, nunca hay aviso.
+  app.get('/curriculum-notice', readLimit, async (request) => {
+    const studentId = requireStudentId(request)
+    return { complete: await isWushu(studentId) && await hasCurriculumNotice(pool, studentId) }
+  })
+
+  app.post('/curriculum-notice/acknowledge', writeLimit, async (request) => {
+    return acknowledgeCurriculumNotice(pool, requireStudentId(request))
   })
 
   app.post<{ Body: unknown }>('/electives', writeLimit, async (request, reply) => {

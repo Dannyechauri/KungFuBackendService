@@ -83,6 +83,7 @@ Las pruebas crean una base PostgreSQL local con un nombre aleatorio `kungfu_node
 - `PUT /api/me/forms/:formId/progress` (alumnos e instructores: marca una forma de su grado que aún no sabe como «aprendiendo» con `{ "percent": 0-100 }`; `404` si la forma no es de su grado, `409` si ya la sabe)
 - `DELETE /api/me/forms/:formId/progress` (deja de marcar la forma como en aprendizaje)
 - Currículum marcial: cada forma de `knownForms` en `GET /api/me/profile` lleva `belt` (`{ id, name, order, beltColor, kind }` con `kind` obligatoria, optativa u opcional, o `null` si la forma no está en ningún currículo) y salen en el orden en que se aprendieron; `GET /api/database/students/:id/known-forms` añade lo mismo como columnas `cinturon_*`.
+- `GET /api/me/curriculum-notice` (`{ complete }`: si tiene pendiente de ver el aviso único de «currículum marcial completo», que se crea —V53, `avisos_curriculo_completo`— cuando la escuela acepta o pone la última optativa que faltaba de los cinturones ya superados) y `POST /api/me/curriculum-notice/acknowledge` («Entendido»: no vuelve a salir)
 - `GET /api/me/electives` (alumnos e instructores: sus cinturones superados y el actual, cuántas optativas pide cada uno y las suyas con su estado)
 - `GET /api/me/electives/candidates?gradeId=` (formas que podría poner como optativa en ese cinturón; primero las que ya sabe)
 - `POST /api/me/electives` con `{ gradeId, formId }` (pide una optativa de un cinturón ya superado; queda `PENDIENTE`; `409` si es el actual, si el hueco está lleno o si la forma no vale)
