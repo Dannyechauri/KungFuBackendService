@@ -50,10 +50,12 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
       conocida: boolean
       en_grado_actual: boolean
       es_opcional: boolean
+      es_optativa: boolean
     }>(`
       SELECT f.id_forma::text, f.nombre, e.nombre AS estilo,
              EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS conocida,
-             gf.id_forma IS NOT NULL AS en_grado_actual, COALESCE(gf.es_opcional, FALSE) AS es_opcional
+             gf.id_forma IS NOT NULL AS en_grado_actual, COALESCE(gf.es_opcional, FALSE) AS es_opcional,
+             COALESCE(gf.es_optativa, FALSE) AS es_optativa
       FROM formas f
       JOIN estilos e ON e.id_estilo = f.id_estilo
       LEFT JOIN grado_forma gf ON gf.id_forma = f.id_forma
@@ -67,6 +69,7 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
       known: form.conocida,
       inCurrentGrade: form.en_grado_actual,
       optional: form.es_opcional,
+      elective: form.es_optativa,
     }))
   })
 

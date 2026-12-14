@@ -1263,6 +1263,44 @@ describe('auth and backwards-compatible database API', () => {
     await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [ids.student, pendingForm])
   })
 
+  it('preserves optional forms and exposes elective forms in profile and performance', async () => {
+    const forms = await pool.query<{ id_forma: string }>(`
+      INSERT INTO formas (id_estilo, nombre) VALUES ($1, 'Forma opcional tipo'), ($1, 'Forma optativa tipo')
+      RETURNING id_forma::text
+    `, [ids.style])
+    const [optionalId, electiveId] = forms.rows.map((row) => row.id_forma)
+    await pool.query(`
+      INSERT INTO grado_forma (id_grado, id_forma, es_opcional)
+      VALUES ($1, $2, TRUE), ($1, $3, TRUE)
+    `, [ids.grade, optionalId, electiveId])
+    const { cookie: adminCookie } = await login('admin@test.invalid')
+    const update = (payload: object) => app.inject({
+      method: 'PUT', url: `/api/database/tables/grado_forma/rows/${ids.grade},${electiveId}`,
+      headers: authHeaders(adminCookie), payload,
+    })
+    expect((await update({ es_opcional: true, es_optativa: true })).statusCode).toBe(200)
+    const { cookie: studentCookie } = await login('student@test.invalid')
+    for (const url of ['/api/me/profile', '/api/performance/forms']) {
+      const response = await app.inject({ url, headers: authHeaders(studentCookie) })
+      expect(response.statusCode).toBe(200)
+      const items = url.endsWith('/profile') ? response.json().gradeForms : response.json()
+      expect(items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: Number(optionalId), optional: true, elective: false }),
+        expect.objectContaining({ id: Number(electiveId), optional: true, elective: true }),
+      ]))
+    }
+    await expect(pool.query('UPDATE grado_forma SET es_opcional = FALSE WHERE id_grado = $1 AND id_forma = $2', [ids.grade, electiveId]))
+      .rejects.toMatchObject({ code: '23514' })
+    expect((await update({ es_opcional: true, es_optativa: false })).statusCode).toBe(200)
+    expect((await pool.query('SELECT es_opcional, es_optativa FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, electiveId])).rows[0])
+      .toEqual({ es_opcional: true, es_optativa: false })
+    expect((await update({ es_opcional: false, es_optativa: false })).statusCode).toBe(200)
+    expect((await pool.query('SELECT es_opcional, es_optativa FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, electiveId])).rows[0])
+      .toEqual({ es_opcional: false, es_optativa: false })
+    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = ANY($2::bigint[])', [ids.grade, [optionalId, electiveId]])
+    await pool.query('DELETE FROM formas WHERE id_forma = ANY($1::bigint[])', [[optionalId, electiveId]])
+  })
+
   it('lists students ready for exam (admin, instructors and the student) and lets only the admin register known forms in bulk', async () => {
     const forms = await pool.query<{ id_forma: number }>(`
       INSERT INTO formas (id_estilo, nombre) VALUES ($1, 'Forma de examen'), ($1, 'Forma extra uno'), ($1, 'Forma extra dos')
@@ -1272,7 +1310,7 @@ describe('auth and backwards-compatible database API', () => {
     const nextGrade = await pool.query<{ id_grado: number }>(`
       INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo) VALUES ('Test siguiente', 102, 'Negro', $1) RETURNING id_grado
     `, [ids.style])
-    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE)`, [ids.grade, examForm])
+    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional, es_optativa) VALUES ($1, $2, FALSE, FALSE), ($1, $3, TRUE, TRUE)`, [ids.grade, examForm, extraOne])
 
     const { cookie: adminCookie } = await login('admin@test.invalid')
     const { cookie: instructorCookie } = await login('instructor2@test.invalid')
@@ -1315,7 +1353,7 @@ describe('auth and backwards-compatible database API', () => {
     expect(bulk.json()).toEqual({ added: expect.arrayContaining([extraOne, extraTwo]), alreadyKnown: [examForm] })
 
     await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [ids.student, [examForm, extraOne, extraTwo]])
-    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, examForm])
+    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = ANY($2::bigint[])', [ids.grade, [examForm, extraOne]])
     await pool.query('DELETE FROM grados WHERE id_grado = $1', [nextGrade.rows[0]!.id_grado])
   })
 
@@ -2886,11 +2924,12 @@ describe('student forms on grade changes', () => {
     const advancedGrade = grades.rows.find((grade) => grade.orden_grado === firstOrder + 3)!
     const forms = await pool.query<{ id_forma: string; nombre: string }>(`
       INSERT INTO formas (id_estilo, nombre)
-      VALUES ($1, $2), ($1, $3), ($1, $4), ($1, $5), ($1, $6)
+      VALUES ($1, $2), ($1, $3), ($1, $4), ($1, $5), ($1, $6), ($1, $7)
       RETURNING id_forma, nombre
-    `, [styleId, `Forma inferior ${suffix}`, `Forma opcional ${suffix}`, `Forma media ${suffix}`, `Forma superior ${suffix}`, `Forma avanzada ${suffix}`])
+    `, [styleId, `Forma inferior ${suffix}`, `Forma opcional ${suffix}`, `Forma media ${suffix}`, `Forma superior ${suffix}`, `Forma avanzada ${suffix}`, `Forma optativa ${suffix}`])
     const lowerForm = Number(forms.rows.find((form) => form.nombre === `Forma inferior ${suffix}`)!.id_forma)
     const optionalForm = Number(forms.rows.find((form) => form.nombre === `Forma opcional ${suffix}`)!.id_forma)
+    const electiveForm = Number(forms.rows.find((form) => form.nombre === `Forma optativa ${suffix}`)!.id_forma)
     const middleForm = Number(forms.rows.find((form) => form.nombre === `Forma media ${suffix}`)!.id_forma)
     const upperForm = Number(forms.rows.find((form) => form.nombre === `Forma superior ${suffix}`)!.id_forma)
     const advancedForm = Number(forms.rows.find((form) => form.nombre === `Forma avanzada ${suffix}`)!.id_forma)
@@ -2898,6 +2937,7 @@ describe('student forms on grade changes', () => {
       INSERT INTO grado_forma (id_grado, id_forma, es_opcional)
       VALUES ($1, $2, FALSE), ($1, $3, TRUE), ($4, $5, FALSE), ($6, $7, FALSE), ($8, $9, FALSE)
     `, [lowerGrade.id_grado, lowerForm, optionalForm, middleGrade.id_grado, middleForm, upperGrade.id_grado, upperForm, advancedGrade.id_grado, advancedForm])
+    await pool.query('INSERT INTO grado_forma (id_grado, id_forma, es_opcional, es_optativa) VALUES ($1, $2, TRUE, TRUE)', [lowerGrade.id_grado, electiveForm])
 
     const { cookie } = await login('admin@test.invalid')
     const created = await app.inject({
@@ -3025,6 +3065,25 @@ describe('student forms on grade changes', () => {
 })
 
 describe('database migration runner', () => {
+  it('preserves existing required and optional grade forms when adding electives', async () => {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query('CREATE TEMP TABLE grado_forma (es_opcional BOOLEAN NOT NULL) ON COMMIT DROP')
+      await client.query('INSERT INTO grado_forma (es_opcional) VALUES (FALSE), (TRUE)')
+      const migration = await readFile(path.join(process.cwd(), 'src', 'main', 'resources', 'db', 'migration', 'V49__add_elective_grade_forms.sql'), 'utf8')
+      await client.query(migration)
+      const result = await client.query('SELECT es_opcional, es_optativa FROM grado_forma ORDER BY es_opcional')
+      expect(result.rows).toEqual([
+        { es_opcional: false, es_optativa: false },
+        { es_opcional: true, es_optativa: false },
+      ])
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+  })
+
   it('is safe to call on every backend start', async () => {
     if (!pool) throw new Error('Test database pool has not been initialized.')
     const result = await migrateDatabase(pool)

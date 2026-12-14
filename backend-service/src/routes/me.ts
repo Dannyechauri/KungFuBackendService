@@ -189,11 +189,12 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         descripcion: string | null
         estilo: string
         es_opcional: boolean
+        es_optativa: boolean
         sabida: boolean
         porcentaje: number | null
         fecha_actualizacion: string | null
       }>(`
-        SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo, gf.es_opcional,
+        SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo, gf.es_opcional, gf.es_optativa,
                EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS sabida,
                p.porcentaje, to_char(p.fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
         FROM grado_forma gf
@@ -255,6 +256,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         description: form.descripcion,
         style: form.estilo,
         optional: form.es_opcional,
+        elective: form.es_optativa,
         known: form.sabida,
         learning: !form.sabida && form.porcentaje !== null
           ? { percent: Number(form.porcentaje), updatedOn: form.fecha_actualizacion }
