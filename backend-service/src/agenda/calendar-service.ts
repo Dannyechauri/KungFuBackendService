@@ -79,11 +79,14 @@ export type RecurrencePatch = ParticipationSettings & {
   endsOn?: string | null | undefined
 }
 
+export type CourseVisibility = 'TODOS' | 'WUSHU' | 'NO_WUSHU' | 'NADIE'
+
 export type CourseInput = {
   nombre: string
   tema: string
   descripcion: string | null
   tipo_curso: 'HABITUAL' | 'CURSO_ESPECIAL'
+  visibilidad?: CourseVisibility | undefined
 }
 
 export type CoursePatch = {
@@ -91,6 +94,53 @@ export type CoursePatch = {
   tema?: string | undefined
   descripcion?: string | null | undefined
   tipo_curso?: 'HABITUAL' | 'CURSO_ESPECIAL' | undefined
+  visibilidad?: CourseVisibility | undefined
+}
+
+/** Si quien mira es usuario wushu (los instructores también lo son o no). Sin ficha de alumno (admin): no aplica. */
+export async function viewerIsWushu(pool: Pool, studentId: number | null) {
+  if (studentId === null) return false
+  const result = await pool.query<{ es_wushu: boolean }>('SELECT es_wushu FROM alumnos WHERE id_alumno = $1', [studentId])
+  return result.rows[0]?.es_wushu ?? false
+}
+
+type VisibilityTarget = {
+  visibilidad: unknown
+  id_instructor: unknown
+  creador_rol: string | null
+  creador_id: string | number | null
+}
+
+/**
+ * Si alguien ve completa una clase según la visibilidad de su curso. El admin siempre; el instructor
+ * que la da y quien la creó, también (tienen que poder darla). El resto, según su tipo.
+ */
+export function seesClassFully(target: VisibilityTarget, viewer: CalendarViewer, wushu: boolean) {
+  if (viewer.role === 'ADMIN') return true
+  if (viewer.instructorId !== null && Number(target.id_instructor) === viewer.instructorId) return true
+  if (target.creador_rol === viewer.role && Number(target.creador_id) === viewer.userId) return true
+  switch (target.visibilidad) {
+    case 'WUSHU': return wushu
+    case 'NO_WUSHU': return !wushu
+    case 'NADIE': return false
+    default: return true
+  }
+}
+
+/** Para apuntarse o ver los participantes hay que poder ver la clase completa. */
+export async function assertSeesClassFully(pool: Pool, eventId: number, viewer: CalendarViewer) {
+  if (viewer.role === 'ADMIN') return
+  const result = await pool.query<VisibilityTarget>(`
+    SELECT c.visibilidad, ca.id_instructor, ca.creador_rol, ca.creador_id
+    FROM cursos_agendados ca
+    JOIN cursos c ON c.id_curso = ca.id_curso
+    WHERE ca.id_curso_agendado = $1
+  `, [eventId])
+  const target = result.rows[0]
+  if (!target) return
+  if (!seesClassFully(target, viewer, await viewerIsWushu(pool, viewer.studentId))) {
+    throw new ApiError(403, 'Esta clase no está disponible para tu cuenta.')
+  }
 }
 
 export type RoomInput = {
@@ -343,6 +393,7 @@ const eventSelect = `
          c.descripcion AS curso_descripcion,
          ca.descripcion,
          c.tipo_curso,
+         c.visibilidad,
          i.nombre AS instructor_nombre,
          s.nombre AS sala_nombre,
          ca.limite_participantes,
@@ -381,6 +432,8 @@ const eventSelect = `
 `
 
 type EventRow = Record<string, unknown> & {
+  visibilidad: unknown
+  id_instructor: unknown
   limite_participantes: number | null
   mostrar_asistentes: boolean
   participantes_alumnos: number
@@ -392,9 +445,42 @@ type EventRow = Record<string, unknown> & {
   creador_id: string | null
 }
 
+// Lo que ve quien no puede ver la clase completa: el título y la hora ocupada, sin más.
+function presentRestrictedEvent(row: EventRow) {
+  return {
+    id_curso_agendado: row.id_curso_agendado,
+    id_curso: row.id_curso,
+    id_horario_recurrente: row.id_horario_recurrente,
+    fecha_hora: row.fecha_hora,
+    fecha_hora_fin: row.fecha_hora_fin,
+    activo: row.activo,
+    modificado_manualmente: row.modificado_manualmente,
+    estado_instructor: row.estado_instructor,
+    curso_nombre: row.curso_nombre,
+    tipo_curso: row.tipo_curso,
+    curso_tema: null,
+    curso_descripcion: null,
+    descripcion: null,
+    id_instructor: null,
+    instructor_nombre: null,
+    id_sala: null,
+    sala_nombre: null,
+    limite_participantes: null,
+    mostrar_asistentes: false,
+    asistentes: null,
+    completo: false,
+    mi_participacion: null,
+    serie_conocida: false,
+    puede_modificar: false,
+    restringida: true,
+  }
+}
+
 // Los alumnos solo ven el número de asistentes si el administrador lo permite, pero siempre saben si está completo.
-function presentEvent(row: EventRow, viewer: CalendarViewer) {
-  const { participantes_alumnos: students, participantes_instructores: instructors, mi_rol: myRole, mi_serie: mySeries, creador_rol: creatorRole, creador_id: creatorId, ...event } = row
+function presentEvent(row: EventRow, viewer: CalendarViewer, wushu: boolean) {
+  if (!seesClassFully(row, viewer, wushu)) return presentRestrictedEvent(row)
+  // La visibilidad del curso es una decisión del admin: solo él la recibe.
+  const { participantes_alumnos: students, participantes_instructores: instructors, mi_rol: myRole, mi_serie: mySeries, creador_rol: creatorRole, creador_id: creatorId, visibilidad, ...event } = row
   const limit = row.limite_participantes === null ? null : Number(row.limite_participantes)
   const countVisible = row.mostrar_asistentes || viewer.role !== 'USER'
   return {
@@ -405,6 +491,8 @@ function presentEvent(row: EventRow, viewer: CalendarViewer) {
     mi_participacion: myRole ? { rol: myRole, serie: Boolean(mySeries) } : null,
     serie_conocida: Boolean(row.serie_conocida),
     puede_modificar: ownsRecord(creatorRole, creatorId, viewer),
+    restringida: false,
+    ...(viewer.role === 'ADMIN' ? { visibilidad } : {}),
   }
 }
 
@@ -423,7 +511,8 @@ export async function listCalendarEvents(pool: Pool, from: string, to: string, r
       )
     ORDER BY ca.fecha_hora, ca.id_curso_agendado
   `, [range.fromTimestamp, range.toTimestamp, roomId ?? null, viewer.studentId, viewer.role, viewer.userId, viewer.instructorId])
-  return result.rows.map((row) => presentEvent(row, viewer))
+  const wushu = await viewerIsWushu(pool, viewer.studentId)
+  return result.rows.map((row) => presentEvent(row, viewer, wushu))
 }
 
 export async function listCalendarRooms(pool: Pool) {
@@ -493,9 +582,10 @@ export async function updateCalendarRoom(pool: Pool, id: number, input: RoomPatc
   }
 }
 
-export async function listCalendarCourses(pool: Pool) {
+// La visibilidad de cada curso solo la recibe el admin.
+export async function listCalendarCourses(pool: Pool, includeVisibility = false) {
   const result = await pool.query(`
-    SELECT id_curso, nombre, tema, descripcion, tipo_curso
+    SELECT id_curso, nombre, tema, descripcion, tipo_curso${includeVisibility ? ', visibilidad' : ''}
     FROM cursos
     ORDER BY nombre, id_curso
   `)
@@ -504,10 +594,10 @@ export async function listCalendarCourses(pool: Pool) {
 
 export async function createCalendarCourse(pool: Pool, input: CourseInput) {
   const result = await pool.query(`
-    INSERT INTO cursos (nombre, tema, descripcion, tipo_curso)
-    VALUES ($1, $2, $3, $4)
-    RETURNING id_curso, nombre, tema, descripcion, tipo_curso
-  `, [input.nombre.trim(), input.tema.trim(), input.descripcion?.trim() || null, input.tipo_curso])
+    INSERT INTO cursos (nombre, tema, descripcion, tipo_curso, visibilidad)
+    VALUES ($1, $2, $3, $4, $5)
+    RETURNING id_curso, nombre, tema, descripcion, tipo_curso, visibilidad
+  `, [input.nombre.trim(), input.tema.trim(), input.descripcion?.trim() || null, input.tipo_curso, input.visibilidad ?? 'TODOS'])
   return result.rows[0]
 }
 
@@ -525,7 +615,7 @@ export async function updateCalendarCourse(pool: Pool, id: number, input: Course
   }
 
   const fields: Array<[keyof CoursePatch, string]> = [
-    ['nombre', 'nombre'], ['tema', 'tema'], ['descripcion', 'descripcion'], ['tipo_curso', 'tipo_curso'],
+    ['nombre', 'nombre'], ['tema', 'tema'], ['descripcion', 'descripcion'], ['tipo_curso', 'tipo_curso'], ['visibilidad', 'visibilidad'],
   ]
   const updates = fields.filter(([key]) => input[key] !== undefined)
   if (!updates.length) throw new ApiError(400, 'Indica al menos un campo para actualizar.')
@@ -537,7 +627,7 @@ export async function updateCalendarCourse(pool: Pool, id: number, input: Course
   const result = await pool.query(`
     UPDATE cursos SET ${assignments}
     WHERE id_curso = $${values.length + 1}
-    RETURNING id_curso, nombre, tema, descripcion, tipo_curso
+    RETURNING id_curso, nombre, tema, descripcion, tipo_curso, visibilidad
   `, [...values, id])
   return result.rows[0]
 }
