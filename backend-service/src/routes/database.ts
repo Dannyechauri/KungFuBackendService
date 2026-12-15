@@ -556,22 +556,24 @@ async function instructorHasAssignments(db: Pool | PoolClient, instructorId: str
   return result.rows[0]!.assigned
 }
 
-async function deleteInstructorAssignments(client: PoolClient, instructorId: string) {
-  await client.query(`
-    INSERT INTO excepciones_horario_recurrente (id_horario_recurrente, fecha_recurrencia)
-    SELECT id_horario_recurrente, fecha_recurrencia
-    FROM cursos_agendados
-    WHERE id_instructor = $1 AND id_horario_recurrente IS NOT NULL AND fecha_recurrencia IS NOT NULL
-    ON CONFLICT DO NOTHING
+// Al borrar a un instructor, sus clases y horarios (pasados y futuros) se quedan «sin instructor»:
+// se conserva el historial y el admin puede asignar a otro. Las que esperaban su aceptación dejan de
+// estar pendientes (ya no hay a quién preguntar) para que sigan saliendo en el calendario.
+async function unassignInstructorClasses(client: PoolClient, instructorId: string) {
+  await client.query("UPDATE cursos_agendados SET estado_instructor = 'ACEPTADO' WHERE id_instructor::text = $1 AND estado_instructor = 'PENDIENTE'", [instructorId])
+  await client.query('UPDATE cursos_agendados SET id_instructor = NULL WHERE id_instructor::text = $1', [instructorId])
+  await client.query("UPDATE horarios_recurrentes SET estado_instructor = 'ACEPTADO' WHERE id_instructor::text = $1 AND estado_instructor = 'PENDIENTE'", [instructorId])
+  await client.query('UPDATE horarios_recurrentes SET id_instructor = NULL WHERE id_instructor::text = $1', [instructorId])
+  await client.query('DELETE FROM instructor_estilo WHERE id_instructor::text = $1', [instructorId])
+}
+
+/** Si tiene clases u horarios propios (pasados o futuros): al borrarlo quedarán sin instructor. */
+async function instructorHasClassHistory(db: Pool | PoolClient, instructorId: string) {
+  const result = await db.query<{ history: boolean }>(`
+    SELECT EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1)
+      OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1) AS history
   `, [instructorId])
-  await client.query(`
-    DELETE FROM cursos_agendados
-    WHERE id_instructor = $1 OR id_horario_recurrente IN (
-      SELECT id_horario_recurrente FROM horarios_recurrentes WHERE id_instructor = $1
-    )
-  `, [instructorId])
-  await client.query('DELETE FROM horarios_recurrentes WHERE id_instructor = $1', [instructorId])
-  await client.query('DELETE FROM instructor_estilo WHERE id_instructor = $1', [instructorId])
+  return result.rows[0]!.history
 }
 
 async function deleteRow(pool: Pool, tableName: string, id: string, user: SessionUser, confirmAssignments = false) {
@@ -619,7 +621,7 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
       )
       const instructorId = instructor.rows[0]?.id_instructor
       if (instructorId) {
-        await deleteInstructorAssignments(client, instructorId)
+        await unassignInstructorClasses(client, instructorId)
         await client.query('DELETE FROM instructores WHERE id_instructor = $1', [instructorId])
         await client.query("UPDATE cursos_agendados SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
         await client.query("UPDATE horarios_recurrentes SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
@@ -671,7 +673,7 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
         throw new ApiError(409, 'Este instructor tiene clases, horarios o participaciones como instructor. Confirma su eliminación y vuelve a intentarlo.')
       }
       await client.query("SELECT set_config('kungfu.delete_instructor', 'true', true)")
-      await deleteInstructorAssignments(client, instructorId!)
+      await unassignInstructorClasses(client, instructorId!)
       await client.query(`
         DELETE FROM participaciones_evento pe USING cursos_agendados ca
         WHERE pe.id_curso_agendado = ca.id_curso_agendado
@@ -862,7 +864,61 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     const [instructorId] = parsePrimaryKeyValues(request.params.instructorId, 1)
     const instructor = await pool.query('SELECT 1 FROM instructores WHERE id_instructor::text = $1', [instructorId])
     if (!instructor.rowCount) throw new ApiError(404, 'No se encontró el instructor.')
-    return { hasAssignments: await instructorHasAssignments(pool, instructorId!) }
+    return {
+      hasAssignments: await instructorHasAssignments(pool, instructorId!),
+      hasClassHistory: await instructorHasClassHistory(pool, instructorId!),
+    }
+  })
+
+  // Lo que quedará «sin instructor» si se da de baja o se desactiva la cuenta de un alumno instructor:
+  // sus clases futuras activas y sus horarios habituales activos. Solo admin, para el aviso previo.
+  app.get<{ Params: { studentId: string } }>('/students/:studentId/instructor-load', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
+    const result = await pool.query<{ id_instructor: string | null; clases: number; horarios: number }>(`
+      SELECT i.id_instructor::text,
+             (SELECT count(*)::int FROM cursos_agendados ca
+              WHERE ca.id_instructor = i.id_instructor AND ca.activo AND NOT ca.oculto_calendario
+                AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')) AS clases,
+             (SELECT count(*)::int FROM horarios_recurrentes hr
+              WHERE hr.id_instructor = i.id_instructor AND hr.activo
+                AND (hr.fecha_fin IS NULL OR hr.fecha_fin >= CURRENT_DATE)) AS horarios
+      FROM alumnos a
+      LEFT JOIN instructores i ON i.id_alumno = a.id_alumno
+      WHERE a.id_alumno::text = $1
+    `, [studentId])
+    const row = result.rows[0]
+    if (!row) throw new ApiError(404, 'No se encontró el alumno.')
+    return { instructorId: row.id_instructor === null ? null : Number(row.id_instructor), futureSessions: row.id_instructor === null ? 0 : row.clases, activeRules: row.id_instructor === null ? 0 : row.horarios }
+  })
+
+  // Clases futuras y horarios habituales cuyo instructor está de baja o desactivado: el admin elige a
+  // otro desde el calendario (en un horario, el cambio vale para todas las clases siguientes).
+  app.get('/classes/without-instructor', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const sessions = await pool.query(`
+      SELECT ca.id_curso_agendado::text, ca.id_horario_recurrente::text, c.nombre AS curso,
+             to_char(ca.fecha_hora, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora,
+             to_char(ca.fecha_hora_fin, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora_fin,
+             i.id_instructor::text, i.nombre AS instructor_anterior
+      FROM cursos_agendados ca
+      JOIN cursos c ON c.id_curso = ca.id_curso
+      LEFT JOIN instructores i ON i.id_instructor = ca.id_instructor
+      WHERE COALESCE(NOT i.activo, TRUE) AND ca.activo AND NOT ca.oculto_calendario
+        AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+      ORDER BY ca.fecha_hora, ca.id_curso_agendado
+    `)
+    const rules = await pool.query(`
+      SELECT hr.id_horario_recurrente::text, c.nombre AS curso, hr.dia_semana,
+             to_char(hr.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(hr.hora_fin, 'HH24:MI') AS hora_fin,
+             i.id_instructor::text, i.nombre AS instructor_anterior
+      FROM horarios_recurrentes hr
+      JOIN cursos c ON c.id_curso = hr.id_curso
+      LEFT JOIN instructores i ON i.id_instructor = hr.id_instructor
+      WHERE COALESCE(NOT i.activo, TRUE) AND hr.activo AND (hr.fecha_fin IS NULL OR hr.fecha_fin >= CURRENT_DATE)
+      ORDER BY hr.dia_semana, hr.hora_inicio, hr.id_horario_recurrente
+    `)
+    return { sessions: sessions.rows, rules: rules.rows }
   })
 
   app.put<{ Params: { studentId: string; formId: string }; Body: unknown }>(

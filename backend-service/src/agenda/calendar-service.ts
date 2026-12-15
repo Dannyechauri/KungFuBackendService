@@ -395,6 +395,7 @@ const eventSelect = `
          c.tipo_curso,
          c.visibilidad,
          i.nombre AS instructor_nombre,
+         COALESCE(NOT i.activo, TRUE) AS sin_instructor,
          s.nombre AS sala_nombre,
          ca.limite_participantes,
          ca.mostrar_asistentes,
@@ -419,7 +420,7 @@ const eventSelect = `
          )) AS serie_conocida
   FROM cursos_agendados ca
   JOIN cursos c ON c.id_curso = ca.id_curso
-  JOIN instructores i ON i.id_instructor = ca.id_instructor
+  LEFT JOIN instructores i ON i.id_instructor = ca.id_instructor
   LEFT JOIN salas s ON s.id_sala = ca.id_sala
   LEFT JOIN LATERAL (
     SELECT count(*) FILTER (WHERE pe.rol = 'ALUMNO')::int AS alumnos,
@@ -458,6 +459,7 @@ function presentRestrictedEvent(row: EventRow) {
     estado_instructor: row.estado_instructor,
     curso_nombre: row.curso_nombre,
     tipo_curso: row.tipo_curso,
+    sin_instructor: false,
     curso_tema: null,
     curso_descripcion: null,
     descripcion: null,
@@ -485,6 +487,10 @@ function presentEvent(row: EventRow, viewer: CalendarViewer, wushu: boolean) {
   const countVisible = row.mostrar_asistentes || viewer.role !== 'USER'
   return {
     ...event,
+    // Si quien la tenía está de baja o desactivado, la clase queda «sin instructor» hasta que el admin
+    // asigne a otro (se conserva quién era, por si se reactiva).
+    instructor_nombre: row.sin_instructor ? null : row.instructor_nombre,
+    sin_instructor: Boolean(row.sin_instructor),
     limite_participantes: limit,
     asistentes: countVisible ? { alumnos: Number(students), instructores: Number(instructors) } : null,
     completo: limit !== null && Number(students) >= limit,
@@ -1185,7 +1191,7 @@ export async function cancelRecurringRule(pool: Pool, id: number, actor: Calenda
 export async function listRecurringRules(pool: Pool, actor: CalendarActor) {
   const result = await pool.query(`
     SELECT hr.id_horario_recurrente, hr.id_curso, c.nombre AS curso_nombre,
-           c.tipo_curso, hr.id_instructor, i.nombre AS instructor_nombre,
+           c.tipo_curso, hr.id_instructor, i.nombre AS instructor_nombre, COALESCE(NOT i.activo, TRUE) AS sin_instructor,
            hr.id_sala, s.nombre AS sala_nombre,
            hr.dia_semana, hr.hora_inicio::text, hr.hora_fin::text,
            hr.fecha_inicio::text, hr.fecha_fin::text, hr.activo,
@@ -1193,7 +1199,7 @@ export async function listRecurringRules(pool: Pool, actor: CalendarActor) {
            hr.creador_rol, hr.creador_id::text AS creador_id
     FROM horarios_recurrentes hr
     JOIN cursos c ON c.id_curso = hr.id_curso
-    JOIN instructores i ON i.id_instructor = hr.id_instructor
+    LEFT JOIN instructores i ON i.id_instructor = hr.id_instructor
     LEFT JOIN salas s ON s.id_sala = hr.id_sala
     ORDER BY hr.dia_semana, hr.hora_inicio
   `)

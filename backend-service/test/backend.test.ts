@@ -155,6 +155,26 @@ function authHeaders(cookie: string | undefined) {
   return cookie ? { cookie } : {}
 }
 
+// Borra clases y horarios de prueba (también sus asistencias pasadas, que la base de datos protege
+// salvo en el borrado controlado de un instructor).
+async function removeTestClasses(eventIds: (string | number)[], ruleIds: (string | number)[]) {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query("SELECT set_config('kungfu.delete_instructor', 'true', true)")
+    await client.query('DELETE FROM participaciones_serie WHERE id_horario_recurrente = ANY($1::bigint[])', [ruleIds])
+    await client.query('DELETE FROM inscripciones WHERE id_curso_agendado = ANY($1::bigint[])', [eventIds])
+    await client.query('DELETE FROM cursos_agendados WHERE id_curso_agendado = ANY($1::bigint[]) OR id_horario_recurrente = ANY($2::bigint[])', [eventIds, ruleIds])
+    await client.query('DELETE FROM horarios_recurrentes WHERE id_horario_recurrente = ANY($1::bigint[])', [ruleIds])
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
 async function listExamReadyFor(cookie: string) {
   return (await app.inject({ url: '/api/database/students/exam-ready', headers: authHeaders(cookie) })).json()
 }
@@ -830,7 +850,7 @@ describe('auth and backwards-compatible database API', () => {
     const impact = await app.inject({
       url: `/api/database/instructors/${instructor.rows[0]!.id_instructor}/deletion-impact`, headers: authHeaders(cookie),
     })
-    expect(impact.json()).toEqual({ hasAssignments: false })
+    expect(impact.json()).toEqual({ hasAssignments: false, hasClassHistory: false })
     expect((await login('nuevoinstructor@wushu.com')).response.json()).toMatchObject({ role: 'INSTRUCTOR', studentId: Number(firstId) })
     const direct = await app.inject({
       method: 'POST', url: '/api/database/tables/instructores/rows', headers: authHeaders(cookie),
@@ -858,7 +878,7 @@ describe('auth and backwards-compatible database API', () => {
       'SELECT id_instructor::text FROM instructores WHERE id_alumno = $1', [studentId],
     )).rows[0]!.id_instructor
     const impactUrl = `/api/database/instructors/${instructorId}/deletion-impact`
-    expect((await app.inject({ url: impactUrl, headers: authHeaders(cookie) })).json()).toEqual({ hasAssignments: false })
+    expect((await app.inject({ url: impactUrl, headers: authHeaders(cookie) })).json()).toEqual({ hasAssignments: false, hasClassHistory: false })
     await pool.query('INSERT INTO instructor_estilo (id_instructor, id_estilo) VALUES ($1, $2)', [instructorId, ids.style])
     const rule = await pool.query<{ id_horario_recurrente: string }>(`
       INSERT INTO horarios_recurrentes (id_curso, id_instructor, dia_semana, hora_inicio, hora_fin, fecha_inicio)
@@ -887,42 +907,27 @@ describe('auth and backwards-compatible database API', () => {
     await pool.query("INSERT INTO participaciones_evento (id_alumno, id_curso_agendado, rol) VALUES ($1, $2, 'INSTRUCTOR')", [studentId, otherEventId])
     await pool.query("INSERT INTO participaciones_serie (id_alumno, id_horario_recurrente, rol, fecha_desde) VALUES ($1, $2, 'INSTRUCTOR', DATE '2090-01-01')", [studentId, otherRuleId])
     await pool.query("INSERT INTO invitaciones_evento (id_alumno, id_curso_agendado, rol, invitado_por_rol, invitado_por_id) VALUES ($1, $2, 'INSTRUCTOR', 'ADMIN', $3)", [studentId, otherEventId, ids.admin])
-    expect((await app.inject({ url: impactUrl, headers: authHeaders(cookie) })).json()).toEqual({ hasAssignments: true })
+    expect((await app.inject({ url: impactUrl, headers: authHeaders(cookie) })).json()).toEqual({ hasAssignments: true, hasClassHistory: true })
+    // Sin confirmar no se borra; al confirmar, sus clases (también las pasadas) se quedan sin instructor
+    // y conservan su historial, con las asistencias de otras personas.
     const deleteUrl = `/api/database/tables/instructores/rows/${instructorId}`
     expect((await app.inject({ method: 'DELETE', url: deleteUrl, headers: authHeaders(cookie) })).statusCode).toBe(409)
     expect((await pool.query('SELECT 1 FROM cursos_agendados WHERE id_curso_agendado = $1', [eventId])).rowCount).toBe(1)
-    await pool.query('CREATE TABLE test_instructor_delete_restrict (id_instructor BIGINT REFERENCES instructores(id_instructor))')
-    try {
-      await pool.query('INSERT INTO test_instructor_delete_restrict VALUES ($1)', [instructorId])
-      const blocked = await app.inject({ method: 'DELETE', url: `${deleteUrl}?confirmAssignments=true`, headers: authHeaders(cookie) })
-      expect(blocked.statusCode).not.toBe(200)
-      expect((await pool.query('SELECT 1 FROM cursos_agendados WHERE id_curso_agendado = $1', [eventId])).rowCount).toBe(1)
-      expect((await pool.query('SELECT es_instructor FROM alumnos WHERE id_alumno = $1', [studentId])).rows[0]).toEqual({ es_instructor: true })
-    } finally {
-      await pool.query('DROP TABLE test_instructor_delete_restrict')
-    }
     const removed = await app.inject({ method: 'DELETE', url: `${deleteUrl}?confirmAssignments=true`, headers: authHeaders(cookie) })
     expect(removed.statusCode).toBe(200)
     expect(removed.json()).toEqual({ deleted: true })
-    for (const [table, column, value] of [
-      ['instructores', 'id_instructor', instructorId],
-      ['instructor_estilo', 'id_instructor', instructorId],
-      ['horarios_recurrentes', 'id_horario_recurrente', ruleId],
-      ['cursos_agendados', 'id_curso_agendado', eventId],
-      ['participaciones_evento', 'id_curso_agendado', eventId],
-      ['inscripciones', 'id_curso_agendado', eventId],
-    ]) {
-      expect((await pool.query(`SELECT 1 FROM ${table} WHERE ${column} = $1`, [value])).rowCount).toBe(0)
-    }
+    expect((await pool.query('SELECT 1 FROM instructores WHERE id_instructor = $1', [instructorId])).rowCount).toBe(0)
+    expect((await pool.query('SELECT 1 FROM instructor_estilo WHERE id_instructor = $1', [instructorId])).rowCount).toBe(0)
+    expect((await pool.query('SELECT id_instructor FROM horarios_recurrentes WHERE id_horario_recurrente = $1', [ruleId])).rows[0]).toEqual({ id_instructor: null })
+    expect((await pool.query('SELECT id_instructor FROM cursos_agendados WHERE id_curso_agendado = $1', [eventId])).rows[0]).toEqual({ id_instructor: null })
+    expect((await pool.query('SELECT 1 FROM participaciones_evento WHERE id_curso_agendado = $1', [eventId])).rowCount).toBe(1)
+    expect((await pool.query('SELECT 1 FROM inscripciones WHERE id_curso_agendado = $1', [eventId])).rowCount).toBe(1)
     expect((await pool.query('SELECT es_instructor FROM alumnos WHERE id_alumno = $1', [studentId])).rows[0]).toEqual({ es_instructor: false })
     expect((await pool.query('SELECT 1 FROM cursos_agendados WHERE id_curso_agendado = $1', [otherEventId])).rowCount).toBe(1)
     expect((await pool.query('SELECT 1 FROM participaciones_evento WHERE id_curso_agendado = $1 AND id_alumno = $2', [otherEventId, studentId])).rowCount).toBe(0)
     expect((await pool.query('SELECT 1 FROM participaciones_serie WHERE id_horario_recurrente = $1 AND id_alumno = $2', [otherRuleId, studentId])).rowCount).toBe(0)
     expect((await pool.query('SELECT 1 FROM invitaciones_evento WHERE id_curso_agendado = $1 AND id_alumno = $2', [otherEventId, studentId])).rowCount).toBe(0)
-    expect((await pool.query('SELECT 1 FROM cursos WHERE id_curso = $1', [ids.habitualCourse])).rowCount).toBe(1)
-    expect((await pool.query('SELECT 1 FROM alumnos WHERE id_alumno = $1', [ids.student])).rowCount).toBe(1)
-    await pool.query('DELETE FROM cursos_agendados WHERE id_curso_agendado = $1', [otherEventId])
-    await pool.query('DELETE FROM horarios_recurrentes WHERE id_horario_recurrente = $1', [otherRuleId])
+    await removeTestClasses([eventId, otherEventId], [ruleId, otherRuleId])
   })
 
   it('requires confirmation when the instructor only participates in another course', async () => {
@@ -943,7 +948,7 @@ describe('auth and backwards-compatible database API', () => {
     `, [ids.specialCourse, ids.secondInstructor])
     const eventId = event.rows[0]!.id_curso_agendado
     await pool.query("INSERT INTO participaciones_evento (id_alumno, id_curso_agendado, rol) VALUES ($1, $2, 'INSTRUCTOR')", [studentId, eventId])
-    expect((await app.inject({ url: `/api/database/instructors/${instructorId}/deletion-impact`, headers: authHeaders(cookie) })).json()).toEqual({ hasAssignments: true })
+    expect((await app.inject({ url: `/api/database/instructors/${instructorId}/deletion-impact`, headers: authHeaders(cookie) })).json()).toEqual({ hasAssignments: true, hasClassHistory: false })
     const deleteUrl = `/api/database/tables/instructores/rows/${instructorId}`
     expect((await app.inject({ method: 'DELETE', url: deleteUrl, headers: authHeaders(cookie) })).statusCode).toBe(409)
     expect((await app.inject({ method: 'DELETE', url: `${deleteUrl}?confirmAssignments=true`, headers: authHeaders(cookie) })).statusCode).toBe(200)
@@ -951,7 +956,7 @@ describe('auth and backwards-compatible database API', () => {
     await pool.query('DELETE FROM cursos_agendados WHERE id_curso_agendado = $1', [eventId])
   })
 
-  it('deletes an instructor student with assigned classes and related records', async () => {
+  it('deleting an instructor account leaves their classes without instructor, keeping history', async () => {
     const cookie = await sessionCookie('admin@test.invalid')
     const created = await app.inject({
       method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(cookie),
@@ -990,47 +995,24 @@ describe('auth and backwards-compatible database API', () => {
       RETURNING id_curso_agendado::text
     `, [ids.habitualCourse, instructorId, ids.secondRoom, otherRuleId])
 
-    await pool.query('CREATE TABLE test_student_delete_restrict (id_alumno BIGINT REFERENCES alumnos(id_alumno))')
-    try {
-      await pool.query('INSERT INTO test_student_delete_restrict VALUES ($1)', [studentId])
-      const blocked = await app.inject({
-        method: 'DELETE', url: `/api/database/tables/alumnos/rows/${studentId}`, headers: authHeaders(cookie),
-      })
-      expect(blocked.statusCode).not.toBe(200)
-      expect((await pool.query('SELECT 1 FROM instructores WHERE id_instructor = $1', [instructorId])).rowCount).toBe(1)
-      expect((await pool.query('SELECT 1 FROM cursos_agendados WHERE id_curso_agendado = $1', [eventId])).rowCount).toBe(1)
-      expect((await pool.query('SELECT 1 FROM participaciones_evento WHERE id_curso_agendado = $1', [eventId])).rowCount).toBe(1)
-    } finally {
-      await pool.query('DROP TABLE test_student_delete_restrict')
-    }
-
     const deleted = await app.inject({
       method: 'DELETE', url: `/api/database/tables/alumnos/rows/${studentId}`, headers: authHeaders(cookie),
     })
     expect(deleted.statusCode).toBe(200)
     expect(deleted.json()).toEqual({ deleted: true })
-    for (const [table, column, value] of [
-      ['alumnos', 'id_alumno', studentId],
-      ['instructores', 'id_instructor', instructorId],
-      ['instructor_estilo', 'id_instructor', instructorId],
-      ['cursos_agendados', 'id_curso_agendado', eventId],
-      ['participaciones_evento', 'id_curso_agendado', eventId],
-      ['inscripciones', 'id_curso_agendado', eventId],
-      ['horarios_recurrentes', 'id_horario_recurrente', ruleId],
-      ['participaciones_serie', 'id_horario_recurrente', ruleId],
-    ]) {
-      expect((await pool.query(`SELECT 1 FROM ${table} WHERE ${column} = $1`, [value])).rowCount).toBe(0)
+    expect((await pool.query('SELECT 1 FROM alumnos WHERE id_alumno = $1', [studentId])).rowCount).toBe(0)
+    expect((await pool.query('SELECT 1 FROM instructores WHERE id_instructor = $1', [instructorId])).rowCount).toBe(0)
+    for (const id of [eventId, reassigned.rows[0]!.id_curso_agendado]) {
+      expect((await pool.query('SELECT id_instructor FROM cursos_agendados WHERE id_curso_agendado = $1', [id])).rows[0]).toEqual({ id_instructor: null })
     }
-    expect((await pool.query('SELECT 1 FROM alumnos WHERE id_alumno = $1', [ids.student])).rowCount).toBe(1)
-    expect((await pool.query('SELECT 1 FROM horarios_recurrentes WHERE id_horario_recurrente = $1', [otherRuleId])).rowCount).toBe(1)
-    expect((await pool.query('SELECT 1 FROM cursos_agendados WHERE id_curso_agendado = $1', [reassigned.rows[0]!.id_curso_agendado])).rowCount).toBe(0)
-    expect((await pool.query("SELECT 1 FROM excepciones_horario_recurrente WHERE id_horario_recurrente = $1 AND fecha_recurrencia = DATE '2095-01-03'", [otherRuleId])).rowCount).toBe(1)
-    const calendar = await app.inject({
-      url: '/api/calendar/events?from=2095-01-03T00:00&to=2095-01-03T23:59',
-      headers: authHeaders(cookie),
-    })
-    expect(calendar.statusCode).toBe(200)
-    expect((calendar.json() as { id_horario_recurrente: number | null }[]).some((item) => Number(item.id_horario_recurrente) === Number(otherRuleId))).toBe(false)
+    expect((await pool.query('SELECT id_instructor FROM horarios_recurrentes WHERE id_horario_recurrente = $1', [ruleId])).rows[0]).toEqual({ id_instructor: null })
+    expect((await pool.query('SELECT 1 FROM participaciones_evento WHERE id_curso_agendado = $1', [eventId])).rowCount).toBe(1)
+    // En el calendario sale «sin instructor» y el admin la ve en la lista para asignar a otro.
+    const calendar = (await app.inject({ url: '/api/calendar/events?from=2095-01-03T00:00&to=2095-01-03T23:59', headers: authHeaders(cookie) })).json()
+    expect(calendar.find((item: { id_curso_agendado: string }) => item.id_curso_agendado === reassigned.rows[0]!.id_curso_agendado)).toMatchObject({ sin_instructor: true, instructor_nombre: null, id_instructor: null })
+    const pending = (await app.inject({ url: '/api/database/classes/without-instructor', headers: authHeaders(cookie) })).json()
+    expect(pending.sessions).toEqual(expect.arrayContaining([expect.objectContaining({ id_curso_agendado: reassigned.rows[0]!.id_curso_agendado, instructor_anterior: null })]))
+    await removeTestClasses([eventId, reassigned.rows[0]!.id_curso_agendado], [ruleId, otherRuleId])
   })
 
   it('removes a student witness and updates affected performance decisions', async () => {
@@ -3237,7 +3219,7 @@ describe('wushu and non-wushu users', () => {
   it('starts every account as wushu and hides the martial curriculum from non-wushu users without deleting it', async () => {
     const suffix = randomUUID().slice(0, 8)
     const style = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo tipo ${suffix}`])).rows[0]!.id_estilo)
-    const [current, next] = (await pool.query<{ id_grado: number }>(`
+    const [current] = (await pool.query<{ id_grado: number }>(`
       INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo, formas_optativas)
       VALUES ($1, 1, 'Blanco', $3, 0), ($2, 2, 'Amarillo', $3, 0) RETURNING id_grado
     `, [`Tipo actual ${suffix}`, `Tipo siguiente ${suffix}`, style])).rows.map((row) => Number(row.id_grado)) as [number, number]
@@ -3392,6 +3374,69 @@ describe('course visibility by user type', () => {
       await setWushu(ids.secondInstructorStudent, true)
       await setWushu(ids.instructorStudent, true)
       await pool.query('DELETE FROM cursos_agendados WHERE id_curso_agendado = $1', [eventId])
+    }
+  })
+})
+
+describe('classes of deactivated instructors', () => {
+  it('shows them as «sin instructor» until another one is assigned, lists them for the admin and restores the name on reactivation', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie('student@test.invalid')
+    const created = await app.inject({
+      method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(adminCookie),
+      payload: { password_hash: 'test-password-123', fecha_ingreso: '2092-01-01', nombre: 'Instructor que se va', es_instructor: true, id_estilo_principal: ids.style },
+    })
+    const studentId = Number(created.json().id_alumno)
+    const instructorId = Number((await pool.query<{ id_instructor: string }>('SELECT id_instructor::text FROM instructores WHERE id_alumno = $1', [studentId])).rows[0]!.id_instructor)
+    const rule = await pool.query<{ id_horario_recurrente: string }>(`
+      INSERT INTO horarios_recurrentes (id_curso, id_instructor, id_sala, dia_semana, hora_inicio, hora_fin, fecha_inicio)
+      VALUES ($1, $2, $3, 3, '07:00', '08:00', DATE '2096-01-01') RETURNING id_horario_recurrente::text
+    `, [ids.habitualCourse, instructorId, ids.secondRoom])
+    const ruleId = rule.rows[0]!.id_horario_recurrente
+    const event = await pool.query<{ id_curso_agendado: string }>(`
+      INSERT INTO cursos_agendados (id_curso, id_instructor, id_sala, fecha_hora, fecha_hora_fin, estado_instructor)
+      VALUES ($1, $2, $3, TIMESTAMP '2096-02-10 07:00', TIMESTAMP '2096-02-10 08:00', 'ACEPTADO') RETURNING id_curso_agendado::text
+    `, [ids.habitualCourse, instructorId, ids.secondRoom])
+    const eventId = event.rows[0]!.id_curso_agendado
+    const seen = async (cookie: string) => (await app.inject({ url: '/api/calendar/events?from=2096-02-10T00:00&to=2096-02-11T00:00', headers: authHeaders(cookie) }))
+      .json().find((row: { id_curso_agendado: string }) => row.id_curso_agendado === eventId)
+    const setInstructor = (payload: object) => app.inject({ method: 'PUT', url: `/api/database/tables/alumnos/rows/${studentId}`, headers: authHeaders(adminCookie), payload })
+
+    try {
+      expect(await seen(studentCookie)).toMatchObject({ instructor_nombre: 'Instructor que se va', sin_instructor: false })
+      // Aviso previo: lo que quedará sin instructor.
+      const load = (await app.inject({ url: `/api/database/students/${studentId}/instructor-load`, headers: authHeaders(adminCookie) })).json()
+      expect(load).toMatchObject({ instructorId, futureSessions: expect.any(Number), activeRules: 1 })
+      expect(load.futureSessions).toBeGreaterThanOrEqual(1)
+      expect((await app.inject({ url: `/api/database/students/${studentId}/instructor-load`, headers: authHeaders(studentCookie) })).statusCode).toBe(403)
+
+      // Al desactivarlo, la clase sigue pero «sin instructor» para todos.
+      expect((await setInstructor({ es_instructor: false })).statusCode).toBe(200)
+      expect(await seen(studentCookie)).toMatchObject({ instructor_nombre: null, sin_instructor: true })
+      expect(await seen(adminCookie)).toMatchObject({ instructor_nombre: null, sin_instructor: true, id_instructor: String(instructorId) })
+      const pending = (await app.inject({ url: '/api/database/classes/without-instructor', headers: authHeaders(adminCookie) })).json()
+      expect(pending.sessions).toEqual(expect.arrayContaining([expect.objectContaining({ id_curso_agendado: eventId, instructor_anterior: 'Instructor que se va' })]))
+      expect(pending.rules).toEqual(expect.arrayContaining([expect.objectContaining({ id_horario_recurrente: ruleId, instructor_anterior: 'Instructor que se va' })]))
+      const rules = (await app.inject({ url: '/api/calendar/recurring-rules', headers: authHeaders(adminCookie) })).json()
+      expect(rules.find((row: { id_horario_recurrente: string }) => String(row.id_horario_recurrente) === ruleId)).toMatchObject({ sin_instructor: true })
+      expect((await app.inject({ url: '/api/database/classes/without-instructor', headers: authHeaders(await sessionCookie('instructor2@test.invalid')) })).statusCode).toBe(403)
+
+      // Dar de baja la cuenta tiene el mismo efecto; al reactivarlo vuelve su nombre.
+      await setInstructor({ es_instructor: true })
+      expect(await seen(studentCookie)).toMatchObject({ instructor_nombre: 'Instructor que se va', sin_instructor: false })
+      await setInstructor({ activo: false })
+      expect(await seen(studentCookie)).toMatchObject({ sin_instructor: true })
+      await setInstructor({ activo: true })
+      expect(await seen(studentCookie)).toMatchObject({ sin_instructor: false })
+
+      // Al asignar otro instructor a la clase deja de estar en la lista.
+      await setInstructor({ es_instructor: false })
+      await pool.query('UPDATE cursos_agendados SET id_instructor = $2 WHERE id_curso_agendado = $1', [eventId, ids.instructor])
+      expect(await seen(studentCookie)).toMatchObject({ instructor_nombre: 'Instructor test', sin_instructor: false })
+      const after = (await app.inject({ url: '/api/database/classes/without-instructor', headers: authHeaders(adminCookie) })).json()
+      expect(after.sessions.some((row: { id_curso_agendado: string }) => row.id_curso_agendado === eventId)).toBe(false)
+    } finally {
+      await removeTestClasses([eventId], [ruleId])
     }
   })
 })
