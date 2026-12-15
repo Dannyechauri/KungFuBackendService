@@ -191,7 +191,9 @@ export async function assignElective(pool: Pool, studentId: number, gradeId: num
 
 /**
  * Si ya no le falta ninguna optativa de los cinturones superados (todas aceptadas), deja el aviso de
- * «currículum completo» para que lo vea una vez. Solo se llama tras aceptar o poner una de esas.
+ * «currículum completo» para que lo vea una vez. Solo se llama tras aceptar o poner una de esas, así
+ * que justo antes le faltaba alguna: si ya lo había visto (p. ej. la escuela subió después las
+ * optativas de un cinturón y ahora las ha vuelto a completar), el aviso vuelve a salir.
  */
 async function noteCurriculumIfComplete(pool: Pool, studentId: number, gradeId: number) {
   await pool.query(`
@@ -217,7 +219,7 @@ async function noteCurriculumIfComplete(pool: Pool, studentId: number, gradeId: 
             WHERE o.id_alumno = a.id_alumno AND o.id_grado = g.id_grado AND o.estado = 'APROBADA'
           )
       )
-    ON CONFLICT (id_alumno) DO NOTHING
+    ON CONFLICT (id_alumno) DO UPDATE SET fecha_creacion = CURRENT_TIMESTAMP, fecha_confirmacion = NULL
   `, [studentId, gradeId])
 }
 
