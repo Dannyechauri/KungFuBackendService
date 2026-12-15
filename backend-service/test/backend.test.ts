@@ -3126,7 +3126,7 @@ describe('elective forms per student', () => {
     expect((await app.inject({ url: '/api/database/tables/alumno_forma_optativa/rows', headers: authHeaders(adminCookie) })).statusCode).toBe(403)
   })
 
-  it('shows a one-time «curriculum complete» notice when the last missing past-belt elective is accepted', async () => {
+  it('shows the «curriculum complete» notice once each time the last missing past-belt elective is accepted', async () => {
     const s = await electiveScenario()
     await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = ANY($1::bigint[])', [[s.first, s.second, s.current]])
     const studentCookie = await sessionCookie(s.email)
@@ -3149,6 +3149,13 @@ describe('elective forms per student', () => {
     expect((await app.inject({ method: 'POST', url: '/api/me/curriculum-notice/acknowledge', headers: authHeaders(studentCookie) })).statusCode).toBe(200)
     // Una vez visto, no vuelve a salir.
     expect(await notice()).toEqual({ complete: false })
+
+    // Si la escuela pide una optativa más en un cinturón superado y el alumno la completa, vuelve a salir.
+    await pool.query('UPDATE grados SET formas_optativas = 2 WHERE id_grado = $1', [s.first])
+    await ask(s.first, s.freeOwn)
+    expect(await notice()).toEqual({ complete: false })
+    await approve(s.freeOwn)
+    expect(await notice()).toEqual({ complete: true })
   })
 
   it('lets only the admin set current-belt electives and counts them for exam readiness and the profile', async () => {
