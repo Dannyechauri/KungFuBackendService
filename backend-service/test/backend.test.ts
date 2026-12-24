@@ -3549,6 +3549,34 @@ describe('classes of deactivated instructors', () => {
 })
 
 describe('database migration runner', () => {
+  it('refuses to run when an applied migration was edited or its file is gone, and seals the ones applied before', async () => {
+    const history = async (version: number) => (await pool.query<{ checksum: string | null }>('SELECT checksum FROM node_schema_history WHERE version = $1', [version])).rows[0]?.checksum
+    const original = await history(45)
+    expect(original).toMatch(/^[0-9a-f]{64}$/u)
+    try {
+      // Una base de antes de guardar huellas: toma la del fichero y sigue igual.
+      await pool.query('UPDATE node_schema_history SET checksum = NULL WHERE version = 45')
+      expect((await migrateDatabase(pool)).migrationsExecuted).toBe(0)
+      expect(await history(45)).toBe(original)
+
+      // El fichero ya no es el que se ejecutó: se para sin aplicar las pendientes (aquí, la última).
+      const last = (await pool.query<{ version: number; name: string; checksum: string }>('SELECT version, name, checksum FROM node_schema_history ORDER BY version DESC LIMIT 1')).rows[0]!
+      await pool.query("UPDATE node_schema_history SET checksum = 'otra' WHERE version = 45")
+      await pool.query('DELETE FROM node_schema_history WHERE version = $1', [last.version])
+      await expect(migrateDatabase(pool)).rejects.toThrow(/No se ha aplicado ningún cambio.*V45__sync_mandatory_student_forms\.sql/u)
+      expect(await history(last.version)).toBeUndefined()
+      await pool.query('INSERT INTO node_schema_history (version, name, checksum) VALUES ($1, $2, $3)', [last.version, last.name, last.checksum])
+      await pool.query('UPDATE node_schema_history SET checksum = $1 WHERE version = 45', [original])
+
+      await pool.query("INSERT INTO node_schema_history (version, name) VALUES (9999, 'sin fichero')")
+      await expect(migrateDatabase(pool)).rejects.toThrow(/ya no tienen fichero: V9999/u)
+    } finally {
+      await pool.query('DELETE FROM node_schema_history WHERE version = 9999')
+      await pool.query('UPDATE node_schema_history SET checksum = $1 WHERE version = 45', [original])
+    }
+    expect((await migrateDatabase(pool)).migrationsExecuted).toBe(0)
+  })
+
   it('is safe to call on every backend start', async () => {
     if (!pool) throw new Error('Test database pool has not been initialized.')
     const result = await migrateDatabase(pool)
