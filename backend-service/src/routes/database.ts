@@ -6,7 +6,7 @@ import { hashPassword, isBcryptHash, isEmailAvailable, MIN_PASSWORD_LENGTH } fro
 import { currentUser, requireRole, Roles, type SessionUser } from '../domain/auth.js'
 import { inTransaction } from '../db/pool.js'
 import {
-  approveElective, assignElective, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective,
+  approveElective, assignElective, exemptMandatoryForm, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective,
 } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
 import { seesClassFully, viewerIsWushu } from '../agenda/calendar-service.js'
@@ -70,6 +70,7 @@ function withoutColumns(row: Row, hidden: ReadonlySet<string>): Row {
 
 const electiveId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const electiveInput = z.object({ gradeId: electiveId, formId: electiveId }).strict()
+const exemptionInput = z.object({ gradeId: electiveId, formId: electiveId, substituteFormId: electiveId.nullish() }).strict()
 function parseElectiveId(value: string) {
   const parsed = electiveId.safeParse(value)
   if (!parsed.success) throw new ApiError(400, 'Identificador inválido.')
@@ -936,7 +937,10 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
         FROM alumnos a
         WHERE a.id_alumno = $1
           AND (
-            EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
+            (
+              EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
+              AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = $2 AND x.id_grado = a.id_grado)
+            )
             OR EXISTS (
               SELECT 1 FROM alumno_forma_optativa o
               WHERE o.id_alumno = $1 AND o.id_grado = a.id_grado AND o.id_forma = $2 AND o.estado = 'APROBADA'
@@ -1002,6 +1006,16 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     },
   )
 
+  // Eximir de una obligatoria (solo admin), con su sustituta o dejando el hueco.
+  app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/exemptions', writeLimit, async (request, reply) => {
+    requireRole(request, [Roles.ADMIN])
+    const studentId = parseElectiveId(request.params.studentId)
+    const parsed = exemptionInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Indica el cinturón y la forma.')
+    const { gradeId, formId, substituteFormId } = parsed.data
+    return reply.code(201).send(await exemptMandatoryForm(pool, studentId, gradeId, formId, substituteFormId ?? null))
+  })
+
   app.get('/electives/pending', readLimit, async (request) => {
     requireRole(request, [Roles.ADMIN])
     return listPendingElectiveRequests(pool)
@@ -1031,6 +1045,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       ON CONFLICT DO NOTHING
       RETURNING id_forma::text
     `, [studentId, formIds, parsed.data.learnedOn])
+    // Lo que consta como sabido deja de estar eximido.
+    await pool.query('DELETE FROM alumno_forma_omitida WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [studentId, formIds])
     return { added: result.rows.map((row) => row.id_forma), alreadyKnown: formIds.filter((id) => !result.rows.some((row) => row.id_forma === id)) }
   })
 

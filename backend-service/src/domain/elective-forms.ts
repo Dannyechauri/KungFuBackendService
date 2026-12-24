@@ -1,5 +1,6 @@
 import type { Pool } from 'pg'
 
+import { inTransaction } from '../db/pool.js'
 import { ApiError } from '../errors.js'
 
 export type ElectiveStatus = 'PENDIENTE' | 'APROBADA'
@@ -10,8 +11,10 @@ export type ElectiveSlot = {
   beltColor: string
   order: number
   current: boolean
-  /** Número de optativas que pide el cinturón. */
+  /** Número de optativas que le pide el cinturón: las del cinturón más una por cada obligatoria eximida. */
   required: number
+  /** Obligatorias de este cinturón de las que el admin le ha eximido. */
+  exemptions: { formId: number; name: string; style: string }[]
   electives: {
     formId: number
     name: string
@@ -36,7 +39,7 @@ export type PendingElectiveRequest = {
   requestedOn: string
 }
 
-// Las reglas viven en la base de datos (V50); aquí solo se traducen sus avisos a respuestas HTTP.
+// Las reglas viven en la base de datos (V50 y V55); aquí solo se traducen sus avisos a respuestas HTTP.
 function translateRuleError(error: unknown): never {
   const code = (error as { code?: string }).code
   if (code === 'WU001' || code === 'WU002' || code === 'WU003') throw new ApiError(409, (error as Error).message)
@@ -68,7 +71,8 @@ export async function listElectiveSlots(pool: Pool, studentId: number): Promise<
     formas_optativas: number
   }>(`
     SELECT g.id_grado::text, g.nombre, g.color_cinturon, g.orden_grado,
-           g.id_grado = a.id_grado AS actual, g.formas_optativas
+           g.id_grado = a.id_grado AS actual,
+           fn_optativas_requeridas(a.id_alumno, g.id_grado) AS formas_optativas
     FROM alumnos a
     JOIN grados actual ON actual.id_grado = a.id_grado
     JOIN grados g ON g.id_estilo = actual.id_estilo AND g.orden_grado <= actual.orden_grado
@@ -95,6 +99,15 @@ export async function listElectiveSlots(pool: Pool, studentId: number): Promise<
     WHERE o.id_alumno = $1
     ORDER BY o.fecha_solicitud, f.nombre
   `, [studentId])
+  const exemptions = await pool.query<{ id_grado: string; id_forma: string; nombre: string; estilo: string }>(`
+    SELECT o.id_grado::text, o.id_forma::text, f.nombre, e.nombre AS estilo
+    FROM alumno_forma_omitida o
+    JOIN grado_forma gf ON gf.id_grado = o.id_grado AND gf.id_forma = o.id_forma AND NOT gf.es_opcional
+    JOIN formas f ON f.id_forma = o.id_forma
+    JOIN estilos e ON e.id_estilo = f.id_estilo
+    WHERE o.id_alumno = $1
+    ORDER BY f.nombre
+  `, [studentId])
 
   return grades.rows.map((grade) => ({
     gradeId: Number(grade.id_grado),
@@ -103,6 +116,9 @@ export async function listElectiveSlots(pool: Pool, studentId: number): Promise<
     order: grade.orden_grado,
     current: grade.actual,
     required: Number(grade.formas_optativas),
+    exemptions: exemptions.rows
+      .filter((row) => row.id_grado === grade.id_grado)
+      .map((row) => ({ formId: Number(row.id_forma), name: row.nombre, style: row.estilo })),
     electives: electives.rows
       .filter((row) => row.id_grado === grade.id_grado)
       .map((row) => ({
@@ -207,14 +223,15 @@ async function noteCurriculumIfComplete(pool: Pool, studentId: number, gradeId: 
       AND aceptada.orden_grado < actual.orden_grado
       AND EXISTS (
         SELECT 1 FROM grados g
-        WHERE g.id_estilo = actual.id_estilo AND g.orden_grado < actual.orden_grado AND g.formas_optativas > 0
+        WHERE g.id_estilo = actual.id_estilo AND g.orden_grado < actual.orden_grado
+          AND fn_optativas_requeridas(a.id_alumno, g.id_grado) > 0
       )
       AND NOT EXISTS (
         SELECT 1
         FROM grados g
         WHERE g.id_estilo = actual.id_estilo
           AND g.orden_grado < actual.orden_grado
-          AND g.formas_optativas > (
+          AND fn_optativas_requeridas(a.id_alumno, g.id_grado) > (
             SELECT count(*) FROM alumno_forma_optativa o
             WHERE o.id_alumno = a.id_alumno AND o.id_grado = g.id_grado AND o.estado = 'APROBADA'
           )
@@ -258,6 +275,43 @@ export async function removeElective(pool: Pool, studentId: number, formId: numb
   )
   if (!result.rows[0]) throw new ApiError(404, 'Esa forma no es optativa de este alumno.')
   return { formId, removed: true, wasPending: result.rows[0].estado === 'PENDIENTE' }
+}
+
+/**
+ * El admin exime al alumno de una obligatoria de su cinturón actual («no la hará») o de uno superado
+ * («se omitió»): deja de constar como sabida y el cinturón le pide una optativa más. La sustituta se
+ * puede poner a la vez; sin ella queda el hueco. Todo o nada: si la sustituta no vale, no se exime.
+ */
+export async function exemptMandatoryForm(pool: Pool, studentId: number, gradeId: number, formId: number, substituteFormId: number | null) {
+  await inTransaction(pool, async (client) => {
+    const student = await client.query('SELECT 1 FROM alumnos WHERE id_alumno = $1 FOR UPDATE', [studentId])
+    if (!student.rowCount) throw new ApiError(404, 'No se encontró el alumno.')
+    const mandatory = await client.query(`
+      SELECT 1
+      FROM alumnos a
+      JOIN grados actual ON actual.id_grado = a.id_grado
+      JOIN grados g ON g.id_estilo = actual.id_estilo AND g.orden_grado <= actual.orden_grado
+      JOIN grado_forma gf ON gf.id_grado = g.id_grado AND NOT gf.es_opcional
+      WHERE a.id_alumno = $1 AND g.id_grado = $2 AND gf.id_forma = $3
+    `, [studentId, gradeId, formId])
+    if (!mandatory.rowCount) throw new ApiError(409, 'Solo se puede eximir de una obligatoria del cinturón actual o de uno ya superado.')
+    const exempted = await client.query(`
+      INSERT INTO alumno_forma_omitida (id_alumno, id_forma, id_grado) VALUES ($1, $2, $3)
+      ON CONFLICT (id_alumno, id_forma) DO UPDATE SET id_grado = EXCLUDED.id_grado
+        WHERE alumno_forma_omitida.id_grado IS NULL
+    `, [studentId, formId, gradeId])
+    if (!exempted.rowCount) throw new ApiError(409, 'Este alumno ya está eximido de esa forma.')
+    await client.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [studentId, formId])
+    if (substituteFormId !== null) {
+      const form = await client.query('SELECT 1 FROM formas WHERE id_forma = $1', [substituteFormId])
+      if (!form.rowCount) throw new ApiError(404, 'No se encontró la forma.')
+      await client.query(`
+        INSERT INTO alumno_forma_optativa (id_alumno, id_grado, id_forma, estado, fecha_revision)
+        VALUES ($1, $2, $3, 'APROBADA', CURRENT_TIMESTAMP)
+      `, [studentId, gradeId, substituteFormId]).catch(translateRuleError)
+    }
+  })
+  return { gradeId, formId, substituteFormId }
 }
 
 /** Peticiones de optativas que esperan al admin, las más antiguas primero. */

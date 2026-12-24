@@ -65,6 +65,7 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
       JOIN estilos e ON e.id_estilo = f.id_estilo
       LEFT JOIN grado_forma gf ON gf.id_forma = f.id_forma
         AND gf.id_grado = (SELECT id_grado FROM alumnos WHERE id_alumno = $1)
+        AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = gf.id_forma AND x.id_grado = gf.id_grado)
       LEFT JOIN alumno_forma_optativa o ON o.id_forma = f.id_forma AND o.id_alumno = $1 AND o.estado = 'APROBADA'
         AND o.id_grado = (SELECT id_grado FROM alumnos WHERE id_alumno = $1)
       ORDER BY COALESCE(gf.es_opcional, FALSE) OR o.id_forma IS NOT NULL, o.id_forma IS NULL, e.nombre, f.nombre

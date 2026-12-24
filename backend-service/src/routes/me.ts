@@ -220,6 +220,8 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
           SELECT gf.id_forma, gf.es_opcional, FALSE AS es_optativa
           FROM grado_forma gf
           WHERE gf.id_grado = $2
+            -- Las obligatorias eximidas no se le piden: salen aparte, en sus optativas.
+            AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = gf.id_forma AND x.id_grado = gf.id_grado)
             AND NOT EXISTS (
               SELECT 1 FROM alumno_forma_optativa o
               WHERE o.id_alumno = $1 AND o.id_forma = gf.id_forma AND o.id_grado = $2 AND o.estado = 'APROBADA'
@@ -353,7 +355,10 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       FROM alumnos a
       WHERE a.id_alumno = $1
         AND (
-          EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
+          (
+            EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
+            AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = $2 AND x.id_grado = a.id_grado)
+          )
           OR EXISTS (
             SELECT 1 FROM alumno_forma_optativa o
             WHERE o.id_alumno = $1 AND o.id_grado = a.id_grado AND o.id_forma = $2 AND o.estado = 'APROBADA'
