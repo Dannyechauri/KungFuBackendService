@@ -826,12 +826,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
   )
 
   app.get<{ Params: { studentId: string } }>('/students/:studentId/known-forms', readLimit, async (request) => {
-    const user = requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR, Roles.USER])
+    requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
     const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
-    // Alumnos solo ven sus propias formas; admin e instructor ven las de cualquiera.
-    if (user.role === Roles.USER && user.userId !== Number(studentId)) {
-      throw new ApiError(403, 'No tienes permiso para ver las formas de este alumno.')
-    }
     // Con el cinturón al que pertenece cada forma (currículum marcial), en el orden en que las aprendió.
     const result = await pool.query<Row>(`
       SELECT af.id_alumno::text, af.id_forma::text,
@@ -848,12 +844,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
   })
 
   app.get<{ Params: { studentId: string } }>('/students/:studentId/learning-forms', readLimit, async (request) => {
-    const user = requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR, Roles.USER])
+    requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
     const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
-    // Alumnos solo ven sus propias formas; admin e instructor ven las de cualquiera.
-    if (user.role === Roles.USER && user.userId !== Number(studentId)) {
-      throw new ApiError(403, 'No tienes permiso para ver las formas de este alumno.')
-    }
     const result = await pool.query<Row>(`
       SELECT p.id_alumno::text, p.id_forma::text, p.porcentaje,
              to_char(p.fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion,
