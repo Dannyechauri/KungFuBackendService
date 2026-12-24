@@ -292,7 +292,7 @@ INSERT INTO traducciones (idioma, original, texto) VALUES
   ('ca', 'Clase vespertina 2do turno', 'Classe de tarda 2n torn'),
   ('ca', 'Combate tradicional', 'Combat tradicional'),
   ('ca', 'Estilo enfocado en fuerza y disciplina', 'Estil centrat en la força i la disciplina'),
-  ('ca', 'Estilo tradicional asociado a formas clasicas. Bak Siu Lam (nombre en cantonés)', 'Estil tradicional associat a formes clàssiques. Bak Siu Lam (nombre en cantonés)'),
+  ('ca', 'Estilo tradicional asociado a formas clasicas. Bak Siu Lam (nombre en cantonés)', 'Estil tradicional associat a formes clàssiques. Bak Siu Lam (nom en cantonès)'),
   ('ca', 'Estilo tradicional de origen chino', 'Estil tradicional d''origen xinès'),
   ('ca', 'Formas no incluidas en los otros estilos', 'Formes no incloses en els altres estils'),
   ('ca', 'Masterclass de abanico', 'Masterclass de ventall'),
