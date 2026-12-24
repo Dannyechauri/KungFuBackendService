@@ -11,6 +11,7 @@ import {
 import { listExamReady } from '../domain/exam-readiness.js'
 import { seesClassFully, viewerIsWushu } from '../agenda/calendar-service.js'
 import { knownFormBeltColumns, knownFormBeltJoin } from '../domain/known-form-belt.js'
+import { listSchoolTexts, saveTranslations } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
 import {
   calendarActor,
@@ -39,7 +40,7 @@ type TableColumnInfo = {
 }
 
 const identifierPattern = /^[a-zA-Z_][a-zA-Z0-9_]*$/u
-const internalTables = new Set(['alumno_forma_omitida', 'alumno_forma_optativa', 'api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
+const internalTables = new Set(['traducciones', 'alumno_forma_omitida', 'alumno_forma_optativa', 'api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
 const unlistedTables = new Set(['alumno_comentarios', 'asistencias_curso'])
 const blockedAllMutationTables = new Set(['alumno_comentarios', ...internalTables])
 const selfServiceTables = new Set(['asistencias_curso'])
@@ -69,6 +70,10 @@ function withoutColumns(row: Row, hidden: ReadonlySet<string>): Row {
 }
 
 const electiveId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const languageCode = z.string().regex(/^[a-z]{2}$/u)
+const translationsInput = z.object({
+  changes: z.array(z.object({ original: z.string().trim().min(1).max(4000), text: z.string().trim().max(4000).nullable() }).strict()).min(1).max(300),
+}).strict()
 const electiveInput = z.object({ gradeId: electiveId, formId: electiveId }).strict()
 const exemptionInput = z.object({ gradeId: electiveId, formId: electiveId, substituteFormId: electiveId.nullish() }).strict()
 function parseElectiveId(value: string) {
@@ -1005,6 +1010,23 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       return removeElective(pool, studentId, formId)
     },
   )
+
+  // Traducciones de lo que escribe la escuela (solo admin): la lista completa y guardar varias a la vez.
+  app.get<{ Params: { language: string } }>('/translations/:language', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const language = languageCode.safeParse(request.params.language)
+    if (!language.success) throw new ApiError(400, 'Idioma no válido.')
+    return listSchoolTexts(pool, language.data)
+  })
+
+  app.put<{ Params: { language: string }; Body: unknown }>('/translations/:language', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const language = languageCode.safeParse(request.params.language)
+    if (!language.success) throw new ApiError(400, 'Idioma no válido.')
+    const parsed = translationsInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Revisa las traducciones: entre 1 y 300 cada vez, de 4000 caracteres como máximo.')
+    return saveTranslations(pool, language.data, parsed.data.changes)
+  })
 
   // Eximir de una obligatoria (solo admin), con su sustituta o dejando el hueco.
   app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/exemptions', writeLimit, async (request, reply) => {

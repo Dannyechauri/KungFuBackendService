@@ -3485,6 +3485,59 @@ describe('course visibility by user type', () => {
   })
 })
 
+describe('translations of the school texts', () => {
+  it('lets only the admin edit them, serves them by language and hides those of courses the viewer cannot see', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie('student@test.invalid')
+    const instructorCookie = await sessionCookie('instructor2@test.invalid')
+    const suffix = randomUUID().slice(0, 6)
+    const mine = async (cookie: string, language = 'ca') => (await app.inject({ url: `/api/me/translations/${language}`, headers: authHeaders(cookie) })).json()
+    const save = (changes: object[], cookie = adminCookie, language = 'ca') => app.inject({ method: 'PUT', url: `/api/database/translations/${language}`, headers: authHeaders(cookie), payload: { changes } })
+    const list = async () => (await app.inject({ url: '/api/database/translations/ca', headers: authHeaders(adminCookie) })).json() as { original: string; text: string | null; section: string; field: string }[]
+    const [name, topic, details] = [`Clase ${suffix}`, `Tema ${suffix}`, `Descripción ${suffix} de más de una línea.\n\n- Una\n- Dos`]
+
+    expect((await app.inject({ url: '/api/me/translations/ca' })).statusCode).toBe(401)
+    expect((await app.inject({ url: '/api/me/translations/xx1', headers: authHeaders(studentCookie) })).statusCode).toBe(400)
+    expect((await app.inject({ url: '/api/database/translations/ca', headers: authHeaders(instructorCookie) })).statusCode).toBe(403)
+    expect((await save([{ original: name, text: 'x' }], instructorCookie)).statusCode).toBe(403)
+    expect((await save([])).statusCode).toBe(400)
+    expect((await app.inject({ url: '/api/database/tables/traducciones/rows', headers: authHeaders(adminCookie) })).statusCode).toBe(403)
+
+    const course = await app.inject({ method: 'POST', url: '/api/calendar/courses', headers: authHeaders(adminCookie), payload: { nombre: name, tema: topic, descripcion: details, tipo_curso: 'HABITUAL', visibilidad: 'NADIE' } })
+    expect((await list()).filter((row) => row.original.includes(suffix))).toEqual([
+      { section: 'cursos', field: 'nombre', original: name, text: null },
+      { section: 'cursos', field: 'tema', original: topic, text: null },
+      { section: 'cursos', field: 'descripcion', original: details, text: null },
+    ])
+
+    expect((await save([{ original: ` ${name} `, text: ` Classe ${suffix} ` }, { original: topic, text: `Tema cat ${suffix}` }, { original: details, text: `Descripció ${suffix}` }])).statusCode).toBe(200)
+    expect((await list()).find((row) => row.original === name)).toMatchObject({ text: `Classe ${suffix}` })
+    expect(await mine(adminCookie)).toMatchObject({ [name]: `Classe ${suffix}`, [topic]: `Tema cat ${suffix}`, [details]: `Descripció ${suffix}` })
+    // Curso «Nadie»: el título lo ve todo el mundo; el tema y la descripción, no.
+    for (const cookie of [studentCookie, instructorCookie]) {
+      const seen = await mine(cookie)
+      expect(seen).toMatchObject({ [name]: `Classe ${suffix}` })
+      expect(seen).not.toHaveProperty(topic)
+      expect(seen).not.toHaveProperty([details])
+    }
+    const url = `/api/calendar/courses/${course.json().id_curso}`
+    const show = (visibilidad: string) => app.inject({ method: 'PATCH', url, headers: authHeaders(adminCookie), payload: { visibilidad } })
+    await show('WUSHU')
+    expect(await mine(studentCookie)).toHaveProperty(topic)
+    await show('NO_WUSHU')
+    expect(await mine(studentCookie)).not.toHaveProperty(topic)
+    expect(await mine(instructorCookie)).toHaveProperty(topic)
+
+    // Otro idioma no se mezcla; quitar la traducción devuelve el castellano; cambiar el original, también.
+    expect((await save([{ original: name, text: `Class ${suffix}` }], adminCookie, 'en')).statusCode).toBe(200)
+    expect((await mine(studentCookie, 'en'))[name]).toBe(`Class ${suffix}`)
+    expect((await save([{ original: name, text: null }])).statusCode).toBe(200)
+    expect(await mine(studentCookie)).not.toHaveProperty(name)
+    await app.inject({ method: 'PATCH', url, headers: authHeaders(adminCookie), payload: { tema: `Tema nuevo ${suffix}` } })
+    expect((await list()).find((row) => row.original === `Tema nuevo ${suffix}`)).toMatchObject({ text: null })
+  })
+})
+
 describe('classes of deactivated instructors', () => {
   it('shows them as «sin instructor» until another one is assigned, lists them for the admin and restores the name on reactivation', async () => {
     const adminCookie = await sessionCookie('admin@test.invalid')

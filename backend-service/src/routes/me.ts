@@ -7,6 +7,7 @@ import { requireUser } from '../domain/auth.js'
 import { acknowledgeCurriculumNotice, hasCurriculumNotice, listElectiveCandidates, listElectiveSlots, requestElective } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
 import { knownFormBeltColumns, knownFormBeltJoin, presentKnownFormBelt, type KnownFormBeltRow } from '../domain/known-form-belt.js'
+import { translationsFor } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
 
 type MeRoutesOptions = { pool: Pool }
@@ -16,6 +17,7 @@ const writeLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } 
 const formId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const progressInput = z.object({ percent: z.number().int().min(0).max(100) }).strict()
 const electiveInput = z.object({ gradeId: formId, formId }).strict()
+const languageCode = z.string().regex(/^[a-z]{2}$/u)
 const passwordInput = z.object({ currentPassword: z.string().min(1), newPassword: z.string().min(1) }).strict()
 
 function parseFormId(value: string) {
@@ -309,6 +311,14 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         styles: instructorRow.estilos,
       } : null,
     }
+  })
+
+  // Lo que escribe la escuela, en el idioma de quien mira. La web lo usa para traducir lo que pinta.
+  app.get<{ Params: { language: string } }>('/translations/:language', readLimit, async (request) => {
+    const user = requireUser(request)
+    const language = languageCode.safeParse(request.params.language)
+    if (!language.success) throw new ApiError(400, 'Idioma no válido.')
+    return translationsFor(pool, language.data, { role: user.role, studentId: user.studentId ?? null, instructorId: user.instructorId ?? null })
   })
 
   app.get('/promotions', readLimit, async (request) => {
