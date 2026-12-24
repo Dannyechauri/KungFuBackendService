@@ -113,16 +113,18 @@ type VisibilityTarget = {
 
 /**
  * Si alguien ve completa una clase según la visibilidad de su curso. El admin siempre; el instructor
- * que la da y quien la creó, también (tienen que poder darla). El resto, según su tipo.
+ * que la da y quien la creó, también (tienen que poder darla). «Nadie» es nadie más. El tipo (wushu
+ * o no) solo filtra a los alumnos: los demás instructores ven todos los cursos que no sean «Nadie».
  */
 export function seesClassFully(target: VisibilityTarget, viewer: CalendarViewer, wushu: boolean) {
   if (viewer.role === 'ADMIN') return true
   if (viewer.instructorId !== null && Number(target.id_instructor) === viewer.instructorId) return true
   if (target.creador_rol === viewer.role && Number(target.creador_id) === viewer.userId) return true
+  if (target.visibilidad === 'NADIE') return false
+  if (viewer.role === 'INSTRUCTOR') return true
   switch (target.visibilidad) {
     case 'WUSHU': return wushu
     case 'NO_WUSHU': return !wushu
-    case 'NADIE': return false
     default: return true
   }
 }

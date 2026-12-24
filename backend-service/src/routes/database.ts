@@ -710,8 +710,8 @@ function defaultEndAt(value: string) {
   return `${wallClock.toISOString().slice(0, 19)}`
 }
 
-// En Datos, un instructor tampoco ve el detalle de las clases y horarios que su tipo no puede ver
-// completos (visibilidad del curso): quedan el curso y las horas, sin instructor, sala ni descripción.
+// En Datos, un instructor tampoco ve el detalle de las clases y horarios que no puede ver completos
+// (cursos «Nadie» que no da él): quedan el curso y las horas, sin instructor, sala ni descripción.
 const restrictedClassTables = new Set(['cursos_agendados', 'horarios_recurrentes'])
 async function withoutRestrictedClassDetails(pool: Pool, user: SessionUser | null, tableName: string, rows: Row[]) {
   if (!user || user.role !== Roles.INSTRUCTOR || !restrictedClassTables.has(tableName) || !rows.length) return rows

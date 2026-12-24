@@ -3344,23 +3344,19 @@ describe('course visibility by user type', () => {
       expect(await seen(studentCookie)).not.toHaveProperty('visibilidad')
       expect(await seen(adminCookie)).toMatchObject({ ...full, visibilidad: 'WUSHU' })
 
-      // No wushu (alumno o instructor): aparece, pero solo con el título y la hora.
+      // Alumno no wushu: aparece, pero solo con el título y la hora. El tipo no filtra a los instructores.
       await setWushu(ids.student, false)
       await setWushu(ids.secondInstructorStudent, false)
       expect(await seen(studentCookie)).toMatchObject(restricted)
       expect((await seen(studentCookie)).curso_nombre).toBe(created.json().nombre)
-      expect(await seen(otherInstructorCookie)).toMatchObject(restricted)
-      expect((await app.inject({ url: `/api/calendar/events/${eventId}/participants`, headers: authHeaders(otherInstructorCookie) })).statusCode).toBe(403)
+      expect((await app.inject({ url: `/api/calendar/events/${eventId}/participants`, headers: authHeaders(studentCookie) })).statusCode).toBe(403)
+      expect(await seen(otherInstructorCookie)).toMatchObject(full)
+      expect(await seen(otherInstructorCookie)).not.toHaveProperty('visibilidad')
+      expect((await app.inject({ url: `/api/calendar/events/${eventId}/participants`, headers: authHeaders(otherInstructorCookie) })).statusCode).toBe(200)
       // Tampoco se puede apuntar.
       const join = await app.inject({ method: 'POST', url: `/api/calendar/events/${eventId}/participation`, headers: authHeaders(studentCookie), payload: { scope: 'occurrence', role: 'ALUMNO' } })
       expect(join.statusCode).toBe(403)
       expect(join.json().message).not.toMatch(/wushu/iu)
-      // En Datos, el instructor tampoco ve el detalle ni la visibilidad.
-      const rows = (await app.inject({ url: '/api/database/tables/cursos_agendados/rows?limit=500', headers: authHeaders(otherInstructorCookie) })).json()
-      expect(rows.find((row: { id_curso_agendado: string }) => Number(row.id_curso_agendado) === eventId)).toMatchObject({ id_instructor: null, id_sala: null, descripcion: null })
-      const courses = (await app.inject({ url: '/api/database/tables/cursos/rows', headers: authHeaders(otherInstructorCookie) })).json()
-      expect(courses.some((row: Record<string, unknown>) => 'visibilidad' in row)).toBe(false)
-
       // El instructor que la da la ve completa aunque no sea de ese tipo.
       await setWushu(ids.instructorStudent, false)
       expect(await seen(teacherCookie)).toMatchObject(full)
@@ -3369,8 +3365,17 @@ describe('course visibility by user type', () => {
       await setWushu(ids.student, true)
       await app.inject({ method: 'PATCH', url: `/api/calendar/courses/${courseId}`, headers: authHeaders(adminCookie), payload: { visibilidad: 'NADIE' } })
       expect(await seen(studentCookie)).toMatchObject(restricted)
+      expect(await seen(otherInstructorCookie)).toMatchObject(restricted)
+      expect((await app.inject({ url: `/api/calendar/events/${eventId}/participants`, headers: authHeaders(otherInstructorCookie) })).statusCode).toBe(403)
+      const instructorJoin = await app.inject({ method: 'POST', url: `/api/calendar/events/${eventId}/participation`, headers: authHeaders(otherInstructorCookie), payload: { scope: 'occurrence', role: 'ALUMNO' } })
+      expect(instructorJoin.statusCode).toBe(403)
       expect(await seen(teacherCookie)).toMatchObject(full)
       expect(await seen(adminCookie)).toMatchObject({ ...full, visibilidad: 'NADIE' })
+      // En Datos, el instructor tampoco ve el detalle ni la visibilidad.
+      const rows = (await app.inject({ url: '/api/database/tables/cursos_agendados/rows?limit=500', headers: authHeaders(otherInstructorCookie) })).json()
+      expect(rows.find((row: { id_curso_agendado: string }) => Number(row.id_curso_agendado) === eventId)).toMatchObject({ id_instructor: null, id_sala: null, descripcion: null })
+      const courses = (await app.inject({ url: '/api/database/tables/cursos/rows', headers: authHeaders(otherInstructorCookie) })).json()
+      expect(courses.some((row: Record<string, unknown>) => 'visibilidad' in row)).toBe(false)
 
       // «Solo no wushu»: al revés.
       await app.inject({ method: 'PATCH', url: `/api/calendar/courses/${courseId}`, headers: authHeaders(adminCookie), payload: { visibilidad: 'NO_WUSHU' } })
