@@ -681,7 +681,7 @@ export async function createCalendarEvent(pool: Pool, input: CalendarEventInput,
       VALUES ($1, $2, $3, $4::timestamp, $5::timestamp, TRUE, $6, $7, $8, $9, $10, $11)
       RETURNING id_curso_agendado
     `, [input.courseId, input.instructorId, input.roomId, start, end,
-      input.participantLimit ?? null, input.showAttendeeCount ?? true, input.description?.trim() || null,
+      input.participantLimit ?? null, input.showAttendeeCount ?? false, input.description?.trim() || null,
       creator.role, creator.userId, selfAssigned ? 'ACEPTADO' : 'PENDIENTE'])
     return result.rows[0]
   })
@@ -1043,7 +1043,7 @@ export async function createRecurringRules(pool: Pool, input: RecurrenceInput, c
         VALUES ($1, $2, $3, $4, $5::time, $6::time, $7::date, $8::date, TRUE, $9, $10, $11, $12)
         RETURNING id_horario_recurrente
       `, [input.courseId, input.instructorId, input.roomId, weekday, startTime, endTime, input.startsOn, input.endsOn,
-        input.participantLimit ?? null, input.showAttendeeCount ?? true, creator.role, creator.userId])
+        input.participantLimit ?? null, input.showAttendeeCount ?? false, creator.role, creator.userId])
       created.push(result.rows[0])
     }
 

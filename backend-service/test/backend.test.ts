@@ -2653,7 +2653,7 @@ describe('agenda API', () => {
       method: 'POST', url: '/api/calendar/events', headers: authHeaders(adminCookie),
       payload: {
         courseId: ids.specialCourse, instructorId: ids.secondInstructor, roomId: ids.secondRoom,
-        startAt: '2093-01-10T10:00', endAt: '2093-01-10T11:00', participantLimit: 1, showAttendeeCount: false,
+        startAt: '2093-01-10T10:00', endAt: '2093-01-10T11:00', participantLimit: 1, // Sin indicarlo, los alumnos no ven cuántos van.
       },
     })
     expect(created.statusCode).toBe(201)
