@@ -15,7 +15,7 @@ export type ExamReadyStudent = {
  * tantas optativas aprobadas como le pide el grado (una más por exención), y hay un grado siguiente en su estilo. Al aprobar,
  * el admin le sube de grado y la base de datos registra esas formas como sabidas. Con 0 optativas
  * (el valor de partida) el resultado es el mismo que antes de existir las optativas. Solo cuentan los
- * usuarios wushu: los demás no siguen el sistema de cinturones.
+ * usuarios wushu: los demás no tienen currículum marcial.
  */
 export async function listExamReady(pool: Pool, studentId?: number): Promise<ExamReadyStudent[]> {
   const result = await pool.query<ExamReadyStudent>(`

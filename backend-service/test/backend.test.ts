@@ -3363,7 +3363,7 @@ describe('elective forms per student', () => {
 })
 
 describe('wushu and non-wushu users', () => {
-  it('starts a new account as wushu only with a belt or a style that has them, unless the type is given', async () => {
+  it('starts a new account as wushu only with a belt or a style, with or without belts, unless the type is given', async () => {
     const suffix = randomUUID().slice(0, 8)
     const adminCookie = await sessionCookie('admin@test.invalid')
     const newStyle = async (name: string) => Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`${name} ${suffix}`])).rows[0]!.id_estilo)
@@ -3381,7 +3381,7 @@ describe('wushu and non-wushu users', () => {
     }
     expect(await create({})).toBe(false)
     expect(await create({ id_estilo_principal: null, id_grado: null })).toBe(false)
-    expect(await create({ id_estilo_principal: withoutBelts })).toBe(false)
+    expect(await create({ id_estilo_principal: withoutBelts })).toBe(true)
     expect(await create({ id_estilo_principal: withBelts })).toBe(true)
     expect(await create({ id_estilo_principal: withBelts, id_grado: grade })).toBe(true)
     // Si se indica, manda lo indicado.

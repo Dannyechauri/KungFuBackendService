@@ -376,6 +376,11 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
   const data = await preparePayload(tableName, payload, columns, true)
   if (!Object.keys(data).length) throw new ApiError(400, 'No hay columnas válidas para insertar.')
 
+  // «Wushu» es quien practica artes marciales chinas en la escuela, taichí incluido y con o sin cinturones.
+  // Una cuenta nueva lo es si trae estilo o cinturón; si no se sabe, entra como no wushu (ve menos, y el
+  // admin lo cambia en su ficha). Si al crearla se indica, se respeta.
+  if (tableName === 'alumnos') data.es_wushu ??= Boolean(data.id_grado ?? data.id_estilo_principal)
+
   if (tableName === 'asistencias_curso') {
     const actorColumns = ['id_alumno', 'id_instructor', 'id_administrador'].filter((key) => data[key] !== undefined && data[key] !== null)
     if (actorColumns.length !== 1) throw new ApiError(400, 'La asistencia debe identificar a una sola persona.')
