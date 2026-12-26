@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg'
 
 import { inTransaction } from '../db/pool.js'
 import { ApiError } from '../errors.js'
+import { isBeltForm } from './learning-forms.js'
 
 export type ElectiveStatus = 'PENDIENTE' | 'APROBADA'
 
@@ -294,6 +295,10 @@ export async function removeElective(pool: Pool, studentId: number, formId: numb
     [studentId, formId],
   )
   if (!result.rows[0]) throw new ApiError(404, 'Esa forma no es optativa de este alumno.')
+  // Si la había empezado, sigue como opcional suya; sin avance no queda nada que conservar.
+  if (result.rows[0].estado === 'APROBADA') {
+    await pool.query(`DELETE FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2 AND porcentaje = 0 AND NOT ${isBeltForm('$1', '$2')}`, [studentId, formId])
+  }
   return { formId, removed: true, wasPending: result.rows[0].estado === 'PENDIENTE' }
 }
 
@@ -322,6 +327,8 @@ export async function exemptMandatoryForm(pool: Pool, studentId: number, gradeId
     `, [studentId, formId, gradeId])
     if (!exempted.rowCount) throw new ApiError(409, 'Este alumno ya está eximido de esa forma.')
     await client.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [studentId, formId])
+    // No la va a hacer: sin su avance, para que no le quede como opcional.
+    await client.query('DELETE FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [studentId, formId])
     if (substituteFormId !== null) {
       const form = await client.query('SELECT 1 FROM formas WHERE id_forma = $1', [substituteFormId])
       if (!form.rowCount) throw new ApiError(404, 'No se encontró la forma.')

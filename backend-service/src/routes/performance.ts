@@ -55,20 +55,22 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
       es_optativa: boolean
     }>(`
       -- Las optativas aprobadas del grado actual cuentan como del grado y se envían como opcionales
-      -- (compatibilidad con la app Android), además de marcarse como optativas.
+      -- (compatibilidad con la app Android), además de marcarse como optativas. Las opcionales que está
+      -- aprendiendo van con ellas: es lo que practica ahora.
       SELECT f.id_forma::text, f.nombre, e.nombre AS estilo,
              EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS conocida,
-             gf.id_forma IS NOT NULL OR o.id_forma IS NOT NULL AS en_grado_actual,
-             COALESCE(gf.es_opcional, FALSE) OR o.id_forma IS NOT NULL AS es_opcional,
+             gf.id_forma IS NOT NULL OR o.id_forma IS NOT NULL OR p.id_forma IS NOT NULL AS en_grado_actual,
+             gf.id_forma IS NULL AND (o.id_forma IS NOT NULL OR p.id_forma IS NOT NULL) AS es_opcional,
              o.id_forma IS NOT NULL AS es_optativa
       FROM formas f
       JOIN estilos e ON e.id_estilo = f.id_estilo
-      LEFT JOIN grado_forma gf ON gf.id_forma = f.id_forma
+      LEFT JOIN alumno_forma_progreso p ON p.id_alumno = $1 AND p.id_forma = f.id_forma
+      LEFT JOIN grado_forma gf ON gf.id_forma = f.id_forma AND NOT gf.es_opcional
         AND gf.id_grado = (SELECT id_grado FROM alumnos WHERE id_alumno = $1)
         AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = gf.id_forma AND x.id_grado = gf.id_grado)
       LEFT JOIN alumno_forma_optativa o ON o.id_forma = f.id_forma AND o.id_alumno = $1 AND o.estado = 'APROBADA'
         AND o.id_grado = (SELECT id_grado FROM alumnos WHERE id_alumno = $1)
-      ORDER BY COALESCE(gf.es_opcional, FALSE) OR o.id_forma IS NOT NULL, o.id_forma IS NULL, e.nombre, f.nombre
+      ORDER BY es_opcional, o.id_forma IS NULL, e.nombre, f.nombre
     `, [user.studentId])
     return result.rows.map((form) => ({
       id: Number(form.id_forma),

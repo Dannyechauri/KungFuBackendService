@@ -1,7 +1,7 @@
 /**
  * Cinturón al que pertenece cada forma sabida, para el currículum marcial: el de la optativa aprobada
- * del alumno si lo es; si no, el cinturón del estilo de la forma donde es obligatoria u opcional (el
- * más bajo). Formas fuera de cualquier currículo quedan sin cinturón. Espera los alias `af` (fila de
+ * del alumno si lo es; si no, el cinturón del estilo de la forma donde es obligatoria (el más bajo). Las
+ * demás, como las opcionales, quedan sin cinturón. Espera los alias `af` (fila de
  * alumno_forma) y `f` (formas) en la consulta que lo usa.
  */
 export const knownFormBeltJoin = `
@@ -14,10 +14,10 @@ export const knownFormBeltJoin = `
       WHERE o.id_alumno = af.id_alumno AND o.id_forma = af.id_forma AND o.estado = 'APROBADA'
       UNION ALL
       SELECT g.id_grado, g.nombre, g.orden_grado, g.color_cinturon,
-             CASE WHEN gf.es_opcional THEN 'opcional' ELSE 'obligatoria' END, CASE WHEN gf.es_opcional THEN 2 ELSE 1 END
+             'obligatoria', 1
       FROM grado_forma gf
       JOIN grados g ON g.id_grado = gf.id_grado
-      WHERE gf.id_forma = af.id_forma AND g.id_estilo = f.id_estilo
+      WHERE gf.id_forma = af.id_forma AND g.id_estilo = f.id_estilo AND NOT gf.es_opcional
     ) cinturon
     ORDER BY cinturon.prioridad, cinturon.orden_grado
     LIMIT 1
@@ -29,7 +29,7 @@ export type KnownFormBeltRow = {
   cinturon_nombre: string | null
   cinturon_orden: number | null
   cinturon_color: string | null
-  cinturon_tipo: 'obligatoria' | 'optativa' | 'opcional' | null
+  cinturon_tipo: 'obligatoria' | 'optativa' | null
 }
 
 export const knownFormBeltColumns = `

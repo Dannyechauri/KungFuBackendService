@@ -8,6 +8,7 @@ import { acknowledgeCurriculumNotice, hasCurriculumNotice, listElectiveCandidate
 import { listExamReady } from '../domain/exam-readiness.js'
 import { isWushuStudent } from '../domain/class-visibility.js'
 import { knownFormBeltColumns, knownFormBeltJoin, presentKnownFormBelt, type KnownFormBeltRow } from '../domain/known-form-belt.js'
+import { isBeltForm, saveFormProgress, stopLearningForm } from '../domain/learning-forms.js'
 import { translationsFor } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
 
@@ -212,12 +213,12 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         porcentaje: number | null
         fecha_actualizacion: string | null
       }>(`
-        -- Obligatorias y opcionales del grado, y las optativas aprobadas del alumno en ese grado (que se
-        -- envían como opcionales para que la app Android las siga mostrando sin cambios).
+        -- Obligatorias del grado, las optativas aprobadas del alumno en ese grado (que se envían como
+        -- opcionales para que la app Android las siga mostrando sin cambios) y las opcionales que aprende.
         WITH formas_grado AS (
-          SELECT gf.id_forma, gf.es_opcional, FALSE AS es_optativa
+          SELECT gf.id_forma, FALSE AS es_opcional, FALSE AS es_optativa
           FROM grado_forma gf
-          WHERE gf.id_grado = $2
+          WHERE gf.id_grado = $2 AND NOT gf.es_opcional
             -- Las obligatorias eximidas no se le piden: salen aparte, en sus optativas.
             AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = gf.id_forma AND x.id_grado = gf.id_grado)
             AND NOT EXISTS (
@@ -228,6 +229,10 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
           SELECT o.id_forma, TRUE AS es_opcional, TRUE AS es_optativa
           FROM alumno_forma_optativa o
           WHERE o.id_alumno = $1 AND o.id_grado = $2 AND o.estado = 'APROBADA'
+          UNION ALL
+          SELECT p.id_forma, TRUE AS es_opcional, FALSE AS es_optativa
+          FROM alumno_forma_progreso p
+          WHERE p.id_alumno = $1 AND NOT ${isBeltForm('$1', 'p.id_forma')}
         )
         SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo, fg.es_opcional, fg.es_optativa,
                EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS sabida,
@@ -349,48 +354,20 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     return { acknowledged: true }
   })
 
-  // El alumno marca una forma de su grado como "aprendiendo" y su avance; la forma sabida la registra la administración.
+  // El alumno marca una forma de su grado como "aprendiendo", y el avance de esas y de sus opcionales; la forma sabida la registra la administración.
   app.put<{ Params: { formId: string }; Body: unknown }>('/forms/:formId/progress', writeLimit, async (request) => {
     const studentId = await requireWushuStudentId(request)
     const id = parseFormId(request.params.formId)
     const parsed = progressInput.safeParse(request.body ?? {})
     if (!parsed.success) throw new ApiError(400, 'El avance debe ser un número entero entre 0 y 100.')
 
-    const form = await pool.query<{ sabida: boolean }>(`
-      SELECT EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = $2) AS sabida
-      FROM alumnos a
-      WHERE a.id_alumno = $1
-        AND (
-          (
-            EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
-            AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = $2 AND x.id_grado = a.id_grado)
-          )
-          OR EXISTS (
-            SELECT 1 FROM alumno_forma_optativa o
-            WHERE o.id_alumno = $1 AND o.id_grado = a.id_grado AND o.id_forma = $2 AND o.estado = 'APROBADA'
-          )
-        )
-    `, [studentId, id])
-    if (!form.rows[0]) throw new ApiError(404, 'Esa forma no pertenece a tu grado.')
-    if (form.rows[0].sabida) throw new ApiError(409, 'Esa forma ya figura como sabida en tu ficha.')
-
-    const result = await pool.query<{ porcentaje: number; fecha_actualizacion: string }>(`
-      INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje)
-      VALUES ($1, $2, $3)
-      ON CONFLICT (id_alumno, id_forma)
-      DO UPDATE SET porcentaje = EXCLUDED.porcentaje, fecha_actualizacion = CURRENT_TIMESTAMP
-      RETURNING porcentaje, to_char(fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
-    `, [studentId, id, parsed.data.percent])
-    const row = result.rows[0]!
-    return { formId: id, percent: Number(row.porcentaje), updatedOn: row.fecha_actualizacion }
+    return { formId: id, ...await saveFormProgress(pool, studentId, id, parsed.data.percent) }
   })
 
   app.delete<{ Params: { formId: string } }>('/forms/:formId/progress', writeLimit, async (request) => {
     const studentId = await requireWushuStudentId(request)
     const id = parseFormId(request.params.formId)
-    const result = await pool.query('DELETE FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [studentId, id])
-    if (!result.rowCount) throw new ApiError(404, 'No estabas aprendiendo esa forma.')
-    return { formId: id, removed: true }
+    return stopLearningForm(pool, studentId, id)
   })
 
   // Optativas propias: ver los cinturones (superados y actual) con sus huecos, y pedir las de los

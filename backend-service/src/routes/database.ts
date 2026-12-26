@@ -11,6 +11,7 @@ import {
 import { listExamReady } from '../domain/exam-readiness.js'
 import { isWushuStudent, leaveUnseenClasses, seesClassFully } from '../domain/class-visibility.js'
 import { knownFormBeltColumns, knownFormBeltJoin } from '../domain/known-form-belt.js'
+import { addOptionalForms, isBeltForm, removeOptionalForm, saveFormProgress } from '../domain/learning-forms.js'
 import { listSchoolTexts, saveTranslations } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
 import {
@@ -86,6 +87,7 @@ const knownFormsInput = z.object({
   formIds: z.array(z.union([z.string().regex(/^\d+$/u), z.number().int().positive()])).min(1).max(100),
   learnedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).refine((value) => !Number.isNaN(Date.parse(value)) && new Date(value).toISOString().startsWith(value)),
 }).strict()
+const optionalFormsInput = z.object({ formIds: z.array(electiveId).min(1).max(100) }).strict()
 const studentCommentInput = z.object({ comment: z.string().trim().min(1).max(4000) }).strict()
 
 function quoteIdentifier(value: string) {
@@ -374,6 +376,7 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
   const columns = await tableColumns(pool, tableName)
   const data = await preparePayload(tableName, payload, columns, true)
   if (!Object.keys(data).length) throw new ApiError(400, 'No hay columnas válidas para insertar.')
+  assertNoBeltOptional(tableName, data)
 
   // «Wushu» es quien practica artes marciales chinas en la escuela, taichí incluido y con o sin cinturones.
   // Una cuenta nueva lo es si trae estilo o cinturón; si no se sabe, entra como no wushu (ve menos, y el
@@ -418,6 +421,11 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
     await afterSaving(client, tableName, data, result.rows[0])
     return withoutPasswordHash(result.rows[0])
   })
+}
+
+/** Un cinturón solo tiene obligatorias: las opcionales son de cada alumno y se añaden en su ficha. */
+function assertNoBeltOptional(tableName: string, data: Row) {
+  if (tableName === 'grado_forma' && data.es_opcional === true) throw new ApiError(400, 'Las opcionales no van en un cinturón: se añaden en la ficha de cada alumno.')
 }
 
 /** Lo que arrastra guardar una fila, en la misma transacción. */
@@ -543,6 +551,7 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
   const columns = await tableColumns(pool, tableName)
   const data = await preparePayload(tableName, payload, columns)
   if (!Object.keys(data).length) throw new ApiError(400, 'No hay columnas válidas para actualizar.')
+  assertNoBeltOptional(tableName, data)
 
   const names = Object.keys(data).sort()
   const values = names.map((name) => data[name])
@@ -880,7 +889,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     const result = await pool.query<Row>(`
       SELECT p.id_alumno::text, p.id_forma::text, p.porcentaje,
              to_char(p.fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion,
-             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo
+             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo,
+             NOT ${isBeltForm('p.id_alumno', 'p.id_forma')} AS opcional
       FROM alumno_forma_progreso p
       JOIN formas f ON f.id_forma = p.id_forma
       JOIN estilos e ON e.id_estilo = f.id_estilo
@@ -960,37 +970,22 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       const parsed = progressInput.safeParse(request.body ?? {})
       if (!parsed.success) throw new ApiError(400, 'El avance debe ser un número entero entre 0 y 100.')
 
-      const form = await pool.query<{ sabida: boolean }>(`
-        SELECT EXISTS (
-          SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = $2
-        ) AS sabida
-        FROM alumnos a
-        WHERE a.id_alumno = $1
-          AND (
-            (
-              EXISTS (SELECT 1 FROM grado_forma gf WHERE gf.id_grado = a.id_grado AND gf.id_forma = $2)
-              AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = $2 AND x.id_grado = a.id_grado)
-            )
-            OR EXISTS (
-              SELECT 1 FROM alumno_forma_optativa o
-              WHERE o.id_alumno = $1 AND o.id_grado = a.id_grado AND o.id_forma = $2 AND o.estado = 'APROBADA'
-            )
-          )
-      `, [studentId, formId])
-      if (!form.rows[0]) throw new ApiError(404, 'Esa forma no pertenece al grado actual del alumno.')
-      if (form.rows[0].sabida) throw new ApiError(409, 'Esa forma ya figura como sabida en la ficha del alumno.')
-
-      const result = await pool.query<{ porcentaje: number; fecha_actualizacion: string }>(`
-        INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (id_alumno, id_forma)
-        DO UPDATE SET porcentaje = EXCLUDED.porcentaje, fecha_actualizacion = CURRENT_TIMESTAMP
-        RETURNING porcentaje, to_char(fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
-      `, [studentId, formId, parsed.data.percent])
-      const row = result.rows[0]!
-      return { studentId: Number(studentId), formId: Number(formId), percent: Number(row.porcentaje), updatedOn: row.fecha_actualizacion }
+      return { studentId: Number(studentId), formId: Number(formId), ...await saveFormProgress(pool, studentId!, formId!, parsed.data.percent) }
     },
   )
+
+  // Opcionales de un alumno (sin cinturón, no cuentan para el examen): las añade y las quita el admin.
+  app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/learning-forms', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const parsed = optionalFormsInput.safeParse(request.body)
+    if (!parsed.success) throw new ApiError(400, 'Indica las formas (entre 1 y 100).')
+    return addOptionalForms(pool, parseElectiveId(request.params.studentId), parsed.data.formIds)
+  })
+
+  app.delete<{ Params: { studentId: string; formId: string } }>('/students/:studentId/learning-forms/:formId', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    return removeOptionalForm(pool, parseElectiveId(request.params.studentId), parseElectiveId(request.params.formId))
+  })
 
   // Optativas de un alumno: el admin y los instructores las ven; solo el admin las pone, acepta,
   // rechaza o quita (las reglas las aplica la base de datos, V50).

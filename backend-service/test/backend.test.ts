@@ -1147,7 +1147,7 @@ describe('auth and backwards-compatible database API', () => {
     `, [ids.style])
     const [knownForm, pendingForm] = forms.rows.map((row) => Number(row.id_forma))
     await pool.query(`INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, DATE '2091-03-04')`, [ids.student, knownForm])
-    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE), ($1, $3, TRUE)`, [ids.grade, knownForm, pendingForm])
+    await pool.query(`INSERT INTO grado_forma (id_grado, id_forma, es_opcional) VALUES ($1, $2, FALSE), ($1, $3, FALSE)`, [ids.grade, knownForm, pendingForm])
 
     expect((await app.inject({ url: '/api/me/profile' })).statusCode).toBe(401)
 
@@ -1174,8 +1174,8 @@ describe('auth and backwards-compatible database API', () => {
     expect(adminKnownForms.json().map((form: { id_forma: string }) => Number(form.id_forma)))
       .toEqual(body.knownForms.map((form: { id: number }) => form.id))
     expect(body.gradeForms).toEqual([
+      expect.objectContaining({ id: pendingForm, optional: false, known: false }),
       expect.objectContaining({ id: knownForm, optional: false, known: true }),
-      expect.objectContaining({ id: pendingForm, optional: true, known: false }),
     ])
     expect(body.instructor).toBeNull()
 
@@ -1207,8 +1207,8 @@ describe('auth and backwards-compatible database API', () => {
     expect((await progress(pendingForm, { percent: 75 })).json().percent).toBe(75)
     const withProgress = (await app.inject({ url: '/api/me/profile', headers: authHeaders(studentCookie) })).json()
     expect(withProgress.gradeForms).toEqual([
-      expect.objectContaining({ id: knownForm, known: true, learning: null }),
       expect.objectContaining({ id: pendingForm, known: false, learning: expect.objectContaining({ percent: 75 }) }),
+      expect.objectContaining({ id: knownForm, known: true, learning: null }),
     ])
     const adminLearningForms = await app.inject({
       url: `/api/database/students/${ids.student}/learning-forms`,
@@ -1249,6 +1249,7 @@ describe('auth and backwards-compatible database API', () => {
     await pool.query(`INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)`, [ids.student, pendingForm])
     expect((await pool.query('SELECT count(*) FROM alumno_forma_progreso WHERE id_alumno = $1', [ids.student])).rows[0].count).toBe('0')
     await pool.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [ids.student, pendingForm])
+    await pool.query('DELETE FROM grado_forma WHERE id_grado = $1 AND id_forma = $2', [ids.grade, pendingForm])
   })
 
   it('lists students ready for exam (admin, instructors and the student) and lets only the admin register known forms in bulk', async () => {
@@ -3409,10 +3410,11 @@ describe('electives when the belt, the style or the curriculum change', () => {
     await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE), ($1, $3, CURRENT_DATE)', [s.student, s.foreignOne, s.mandatoryCurrent])
     expect(await ready()).toBe(true)
 
-    // Como opcional no cambia nada; al hacerla obligatoria deja de ser su optativa y queda el hueco.
-    expect((await app.inject({ method: 'POST', url: row, headers: authHeaders(adminCookie), payload: { id_grado: s.current, id_forma: s.foreignOne, es_opcional: true } })).statusCode).toBe(200)
+    // Un cinturón ya no admite opcionales. Al hacerla obligatoria deja de ser su optativa y queda el hueco.
+    expect((await app.inject({ method: 'POST', url: row, headers: authHeaders(adminCookie), payload: { id_grado: s.current, id_forma: s.foreignOne, es_opcional: true } })).statusCode).toBe(400)
     expect(await ready()).toBe(true)
-    expect((await app.inject({ method: 'PUT', url: `${row}/${s.current},${s.foreignOne}`, headers: authHeaders(adminCookie), payload: { es_opcional: false } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'POST', url: row, headers: authHeaders(adminCookie), payload: { id_grado: s.current, id_forma: s.foreignOne, es_opcional: false } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'PUT', url: `${row}/${s.current},${s.foreignOne}`, headers: authHeaders(adminCookie), payload: { es_opcional: true } })).statusCode).toBe(400)
     expect(await ready()).toBe(false)
     expect((await assign(s.foreignTwo)).statusCode).toBe(201)
     expect(await ready()).toBe(false)
@@ -3429,6 +3431,98 @@ describe('electives when the belt, the style or the curriculum change', () => {
     await pool.query('INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje) VALUES ($1, $2, 100)', [s.student, s.mandatoryCurrent])
     expect((await app.inject({ method: 'PUT', url: `/api/database/tables/alumnos/rows/${s.student}`, headers: authHeaders(adminCookie), payload: { id_grado: s.next } })).statusCode).toBe(200)
     expect(await known()).toBe(true)
+  })
+})
+
+describe('optional forms: any form, at any time, without a belt', () => {
+  async function optionalScenario() {
+    const s = await electiveScenario()
+    const [admin, instructor, student] = await Promise.all([sessionCookie('admin@test.invalid'), sessionCookie('instructor2@test.invalid'), sessionCookie(s.email)])
+    const call = async (method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, cookie: string, payload?: object) => app.inject({ method, url, headers: authHeaders(cookie), ...(payload ? { payload } : {}) })
+    const base = `/api/database/students/${s.student}`
+    const add = (formIds: number[], cookie = admin) => call('POST', `${base}/learning-forms`, cookie, { formIds })
+    const mark = (formId: number, percent: number) => call('PUT', `/api/me/forms/${formId}/progress`, student, { percent })
+    const profile = async () => (await call('GET', '/api/me/profile', student)).json() as { grade: unknown; gradeForms: { id: number; optional: boolean; elective: boolean; learning: { percent: number } | null }[]; knownForms: { id: number; belt: unknown }[] }
+    const mine = async (formId: number) => (await profile()).gradeForms.find((form) => form.id === formId)
+    return { ...s, admin, instructor, studentCookie: student, call, base, add, mark, profile, mine }
+  }
+
+  it('only the admin adds or removes them; the student and the instructor move the percentage', async () => {
+    const s = await optionalScenario()
+    expect((await s.add([s.foreignOne], s.studentCookie)).statusCode).toBe(403)
+    expect((await s.add([s.foreignOne], s.instructor)).statusCode).toBe(403)
+    expect((await s.mark(s.foreignOne, 20)).statusCode).toBe(404)
+    expect((await s.add([])).statusCode).toBe(400)
+    expect((await s.add([999_999_999])).statusCode).toBe(404)
+
+    // La que ya le pide su cinturón y la que ya sabe se dejan como están; repetir no pierde el avance.
+    expect((await s.add([s.foreignOne, s.mandatoryCurrent, s.mandatoryFirst])).json()).toEqual({ added: [String(s.foreignOne)] })
+    expect(await s.mine(s.foreignOne)).toMatchObject({ optional: true, elective: false, known: false, learning: { percent: 0 } })
+    expect((await s.mine(s.mandatoryCurrent))).toMatchObject({ optional: false, learning: null })
+    expect((await s.mark(s.foreignOne, 40)).json()).toMatchObject({ formId: s.foreignOne, percent: 40 })
+    expect((await s.add([s.foreignOne])).json()).toEqual({ added: [] })
+    expect((await s.call('PUT', `${s.base}/forms/${s.foreignOne}/progress`, s.instructor, { percent: 55 })).json()).toMatchObject({ percent: 55 })
+    expect((await s.mark(s.mandatoryCurrent, 10)).statusCode).toBe(200)
+    const listed = (await s.call('GET', `${s.base}/learning-forms`, s.instructor)).json() as { id_forma: string; opcional: boolean; porcentaje: number }[]
+    expect(listed.map((row) => [Number(row.id_forma), row.opcional, row.porcentaje]).sort()).toEqual([[s.foreignOne, true, 55], [s.mandatoryCurrent, false, 10]].sort())
+    const practice = (await s.call('GET', '/api/performance/forms', s.studentCookie)).json() as { id: number }[]
+    expect(practice.find((form) => form.id === s.foreignOne)).toMatchObject({ inCurrentGrade: true, optional: true, elective: false })
+
+    const stopped = await s.call('DELETE', `/api/me/forms/${s.foreignOne}/progress`, s.studentCookie)
+    expect(stopped.statusCode).toBe(409)
+    expect((await s.call('DELETE', `${s.base}/learning-forms/${s.foreignOne}`, s.instructor)).statusCode).toBe(403)
+    expect((await s.call('DELETE', `${s.base}/learning-forms/${s.mandatoryCurrent}`, s.admin)).statusCode).toBe(404)
+    expect((await s.call('DELETE', `${s.base}/learning-forms/${s.foreignOne}`, s.admin)).statusCode).toBe(200)
+    expect(await s.mine(s.foreignOne)).toBeUndefined()
+    expect((await s.mark(s.foreignOne, 60)).statusCode).toBe(404)
+  })
+
+  it('follow the student to the next belt, count for no exam, and end up in the curriculum without a belt', async () => {
+    const s = await optionalScenario()
+    const ready = async () => (await listExamReadyFor(s.admin)).some((row: { id_alumno: string }) => row.id_alumno === String(s.student))
+    await s.add([s.foreignOne, s.mandatoryNext])
+    await s.mark(s.foreignOne, 30)
+    await s.mark(s.mandatoryNext, 70)
+    expect(await ready()).toBe(false)
+    await s.mark(s.mandatoryCurrent, 100)
+    expect(await ready()).toBe(true)
+
+    expect((await s.call('PUT', `/api/database/tables/alumnos/rows/${s.student}`, s.admin, { id_grado: s.next })).statusCode).toBe(200)
+    expect(await s.mine(s.foreignOne)).toMatchObject({ optional: true, learning: { percent: 30 } })
+    // La que pide el cinturón nuevo pasa a obligatoria con lo que llevaba.
+    expect(await s.mine(s.mandatoryNext)).toMatchObject({ optional: false, learning: { percent: 70 } })
+
+    expect((await s.call('POST', `${s.base}/known-forms`, s.admin, { formIds: [s.foreignOne], learnedOn: '2026-12-26' })).statusCode).toBe(200)
+    expect(await s.mine(s.foreignOne)).toBeUndefined()
+    expect((await s.profile()).knownForms.find((form) => form.id === s.foreignOne)).toMatchObject({ belt: null })
+    expect((await s.mark(s.foreignOne, 10)).statusCode).toBe(409)
+  })
+
+  it('also work without a belt, and an exemption or an elective put back leaves nothing behind', async () => {
+    const s = await optionalScenario()
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = $1', [s.current])
+    await s.mark(s.mandatoryCurrent, 50)
+    expect((await s.call('POST', `${s.base}/exemptions`, s.admin, { gradeId: s.current, formId: s.mandatoryCurrent, substituteFormId: null })).statusCode).toBeLessThan(300)
+    expect(await s.mine(s.mandatoryCurrent)).toBeUndefined()
+
+    // Una optativa sin empezar que se quita desaparece; empezada, sigue como opcional.
+    const elective = (formId: number, method: 'POST' | 'DELETE') => method === 'POST'
+      ? s.call('POST', `${s.base}/electives`, s.admin, { gradeId: s.current, formId })
+      : s.call('DELETE', `${s.base}/electives/${formId}`, s.admin)
+    for (const [percent, left] of [[0, undefined], [45, { optional: true, elective: false, learning: { percent: 45 } }]] as const) {
+      expect((await elective(s.foreignTwo, 'POST')).statusCode).toBe(201)
+      await s.mark(s.foreignTwo, percent)
+      expect(await s.mine(s.foreignTwo)).toMatchObject({ elective: true })
+      expect((await elective(s.foreignTwo, 'DELETE')).statusCode).toBe(200)
+      if (left) expect(await s.mine(s.foreignTwo)).toMatchObject(left)
+      else expect(await s.mine(s.foreignTwo)).toBeUndefined()
+    }
+
+    await pool.query('UPDATE alumnos SET id_grado = NULL WHERE id_alumno = $1', [s.student])
+    expect((await s.add([s.foreignThree])).json().added).toEqual([String(s.foreignThree)])
+    expect((await s.mark(s.foreignThree, 80)).statusCode).toBe(200)
+    expect((await s.profile()).grade).toBeNull()
+    expect(await s.mine(s.foreignThree)).toMatchObject({ optional: true, learning: { percent: 80 } })
   })
 })
 
