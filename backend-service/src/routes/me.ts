@@ -6,6 +6,7 @@ import { hashPassword, MIN_PASSWORD_LENGTH, passwordMatches } from '../auth/auth
 import { requireUser } from '../domain/auth.js'
 import { acknowledgeCurriculumNotice, hasCurriculumNotice, listElectiveCandidates, listElectiveSlots, requestElective } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
+import { isWushuStudent } from '../domain/class-visibility.js'
 import { knownFormBeltColumns, knownFormBeltJoin, presentKnownFormBelt, type KnownFormBeltRow } from '../domain/known-form-belt.js'
 import { translationsFor } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
@@ -34,16 +35,11 @@ function requireStudentId(request: Parameters<typeof requireUser>[0]) {
 
 /** Ficha propia de alumnos e instructores; siempre se resuelve desde la sesión, nunca por parámetro. */
 export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool }) => {
-  async function isWushu(studentId: number) {
-    const result = await pool.query<{ es_wushu: boolean }>('SELECT es_wushu FROM alumnos WHERE id_alumno = $1', [studentId])
-    return result.rows[0]?.es_wushu ?? false
-  }
-
   // El currículum marcial (cinturón, formas, avance y optativas) solo es para usuarios wushu. El tipo
   // no se nombra nunca al usuario: es una decisión de gestión del admin.
   async function requireWushuStudentId(request: Parameters<typeof requireUser>[0]) {
     const studentId = requireStudentId(request)
-    if (!await isWushu(studentId)) throw new ApiError(403, 'Esta sección no está disponible para tu cuenta.')
+    if (!await isWushuStudent(pool, studentId)) throw new ApiError(403, 'Esta sección no está disponible para tu cuenta.')
     return studentId
   }
 
@@ -90,7 +86,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
   /** Si el alumno tiene todas las formas obligatorias de su grado para el examen: el grado al que optaría. */
   app.get('/exam', readLimit, async (request) => {
     const studentId = requireStudentId(request)
-    if (!await isWushu(studentId)) return { nextGrade: null }
+    if (!await isWushuStudent(pool, studentId)) return { nextGrade: null }
     const [ready] = await listExamReady(pool, studentId)
     return { nextGrade: ready?.grado_siguiente ?? null }
   })
@@ -318,12 +314,12 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     const user = requireUser(request)
     const language = languageCode.safeParse(request.params.language)
     if (!language.success) throw new ApiError(400, 'Idioma no válido.')
-    return translationsFor(pool, language.data, { role: user.role, studentId: user.studentId ?? null, instructorId: user.instructorId ?? null })
+    return translationsFor(pool, language.data, { role: user.role, studentId: user.studentId ?? null, userId: user.userId, instructorId: user.instructorId ?? null })
   })
 
   app.get('/promotions', readLimit, async (request) => {
     const studentId = requireStudentId(request)
-    if (!await isWushu(studentId)) return []
+    if (!await isWushuStudent(pool, studentId)) return []
     const result = await pool.query(`
       SELECT id_aviso::text, grado_anterior, grado_nuevo,
              to_char(fecha_creacion AT TIME ZONE 'Europe/Madrid', 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion
@@ -413,7 +409,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
   // faltaba de los cinturones superados). Para quien no sigue los cinturones, nunca hay aviso.
   app.get('/curriculum-notice', readLimit, async (request) => {
     const studentId = requireStudentId(request)
-    return { complete: await isWushu(studentId) && await hasCurriculumNotice(pool, studentId) }
+    return { complete: await isWushuStudent(pool, studentId) && await hasCurriculumNotice(pool, studentId) }
   })
 
   app.post('/curriculum-notice/acknowledge', writeLimit, async (request) => {

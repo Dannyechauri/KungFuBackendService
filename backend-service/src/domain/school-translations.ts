@@ -1,11 +1,15 @@
 import type { Pool } from 'pg'
 
 import { inTransaction } from '../db/pool.js'
+import { visibleCourseIds, type CalendarViewer } from './class-visibility.js'
 
 export type TranslationSection = 'cinturones' | 'estilos' | 'formas' | 'cursos' | 'salas' | 'clases'
 export type SchoolText = { section: TranslationSection; field: 'nombre' | 'tema' | 'descripcion'; original: string; text: string | null }
 export type TranslationChange = { original: string; text: string | null }
-export type TranslationViewer = { role: 'ADMIN' | 'INSTRUCTOR' | 'USER'; studentId: number | null; instructorId: number | null }
+
+// El mismo recorte al leer y al guardar, saltos de línea incluidos; si no, un texto que acaba en uno no
+// encontraría su traducción.
+const trimmed = (text: string) => `btrim(${text}, E' \\n\\r\\t')`
 
 // Cada texto que escribe la escuela y se ve en la app, con el curso al que pertenece si no lo ve todo el
 // mundo (la visibilidad de un curso oculta su tema y sus descripciones, no su nombre). De las clases
@@ -30,10 +34,10 @@ export async function listSchoolTexts(pool: Pool, language: string): Promise<Sch
   const result = await pool.query<SchoolText>(`
     SELECT textos.section, textos.field, textos.original, t.texto AS text
     FROM (
-      SELECT DISTINCT ON (btrim(original)) section, field, btrim(original) AS original, orden
+      SELECT DISTINCT ON (${trimmed('original')}) section, field, ${trimmed('original')} AS original, orden
       FROM (${schoolTexts}) origen
-      WHERE btrim(original) <> ''
-      ORDER BY btrim(original), orden
+      WHERE ${trimmed('original')} <> ''
+      ORDER BY ${trimmed('original')}, orden
     ) textos
     LEFT JOIN traducciones t ON t.idioma = $1 AND md5(t.original) = md5(textos.original)
     ORDER BY textos.orden, textos.original
@@ -42,7 +46,8 @@ export async function listSchoolTexts(pool: Pool, language: string): Promise<Sch
 }
 
 /** Las traducciones que necesita quien mira: castellano → su idioma. Sin las de textos que no puede ver. */
-export async function translationsFor(pool: Pool, language: string, viewer: TranslationViewer): Promise<Record<string, string>> {
+export async function translationsFor(pool: Pool, language: string, viewer: CalendarViewer): Promise<Record<string, string>> {
+  const visible = [...await visibleCourseIds(pool, viewer)]
   const result = await pool.query<{ original: string; texto: string }>(`
     SELECT t.original, t.texto
     FROM traducciones t
@@ -51,20 +56,10 @@ export async function translationsFor(pool: Pool, language: string, viewer: Tran
       AND EXISTS (
         SELECT 1
         FROM (${schoolTexts}) origen
-        LEFT JOIN cursos c ON c.id_curso = origen.id_curso
-        WHERE md5(btrim(origen.original)) = md5(t.original)
-          AND (
-            origen.id_curso IS NULL
-            OR $2 = 'ADMIN'
-            OR ($2 = 'INSTRUCTOR' AND c.visibilidad <> 'NADIE')
-            OR EXISTS (SELECT 1 FROM cursos_agendados ca WHERE ca.id_curso = c.id_curso AND ca.id_instructor = $4::bigint)
-            OR ($2 = 'USER' AND (
-              c.visibilidad = 'TODOS'
-              OR c.visibilidad = (SELECT CASE WHEN a.es_wushu THEN 'WUSHU' ELSE 'NO_WUSHU' END FROM alumnos a WHERE a.id_alumno = $3::bigint)
-            ))
-          )
+        WHERE md5(${trimmed('origen.original')}) = md5(t.original)
+          AND (origen.id_curso IS NULL OR origen.id_curso = ANY($2::bigint[]))
       )
-  `, [language, viewer.role, viewer.studentId, viewer.instructorId])
+  `, [language, visible])
   return Object.fromEntries(result.rows.map((row) => [row.original, row.texto]))
 }
 
@@ -72,7 +67,7 @@ export async function translationsFor(pool: Pool, language: string, viewer: Tran
 export async function saveTranslations(pool: Pool, language: string, changes: TranslationChange[]) {
   await inTransaction(pool, async (client) => {
     for (const change of changes) {
-      const original = change.original.trim()
+      const original = change.original.replace(/^[ \n\r\t]+|[ \n\r\t]+$/gu, '')
       const text = change.text?.trim()
       if (!text) {
         await client.query('DELETE FROM traducciones WHERE idioma = $1 AND md5(original) = md5($2::text)', [language, original])

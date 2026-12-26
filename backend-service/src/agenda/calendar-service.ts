@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg'
 
 import { config } from '../config.js'
 import { inTransaction } from '../db/pool.js'
+import { isWushuStudent, leaveUnseenClasses, seesClassFully, visibleCourseIds, type CalendarViewer, type CourseVisibility } from '../domain/class-visibility.js'
 import { ApiError } from '../errors.js'
 
 export const scheduleLock = 4_281_906_711
@@ -11,13 +12,6 @@ const materializationDays = 90
 export type ParticipationSettings = {
   participantLimit?: number | null | undefined
   showAttendeeCount?: boolean | undefined
-}
-
-export type CalendarViewer = {
-  role: string
-  studentId: number | null
-  userId: number
-  instructorId: number | null
 }
 
 export type CalendarActor = { role: 'ADMIN' | 'INSTRUCTOR'; userId: number; instructorId: number | null }
@@ -79,8 +73,6 @@ export type RecurrencePatch = ParticipationSettings & {
   endsOn?: string | null | undefined
 }
 
-export type CourseVisibility = 'TODOS' | 'WUSHU' | 'NO_WUSHU' | 'NADIE'
-
 export type CourseInput = {
   nombre: string
   tema: string
@@ -97,54 +89,6 @@ export type CoursePatch = {
   visibilidad?: CourseVisibility | undefined
 }
 
-/** Si quien mira es usuario wushu (los instructores también lo son o no). Sin ficha de alumno (admin): no aplica. */
-export async function viewerIsWushu(pool: Pool, studentId: number | null) {
-  if (studentId === null) return false
-  const result = await pool.query<{ es_wushu: boolean }>('SELECT es_wushu FROM alumnos WHERE id_alumno = $1', [studentId])
-  return result.rows[0]?.es_wushu ?? false
-}
-
-type VisibilityTarget = {
-  visibilidad: unknown
-  id_instructor: unknown
-  creador_rol: string | null
-  creador_id: string | number | null
-}
-
-/**
- * Si alguien ve completa una clase según la visibilidad de su curso. El admin siempre; el instructor
- * que la da y quien la creó, también (tienen que poder darla). «Nadie» es nadie más. El tipo (wushu
- * o no) solo filtra a los alumnos: los demás instructores ven todos los cursos que no sean «Nadie».
- */
-export function seesClassFully(target: VisibilityTarget, viewer: CalendarViewer, wushu: boolean) {
-  if (viewer.role === 'ADMIN') return true
-  if (viewer.instructorId !== null && Number(target.id_instructor) === viewer.instructorId) return true
-  if (target.creador_rol === viewer.role && Number(target.creador_id) === viewer.userId) return true
-  if (target.visibilidad === 'NADIE') return false
-  if (viewer.role === 'INSTRUCTOR') return true
-  switch (target.visibilidad) {
-    case 'WUSHU': return wushu
-    case 'NO_WUSHU': return !wushu
-    default: return true
-  }
-}
-
-/** Para apuntarse o ver los participantes hay que poder ver la clase completa. */
-export async function assertSeesClassFully(pool: Pool, eventId: number, viewer: CalendarViewer) {
-  if (viewer.role === 'ADMIN') return
-  const result = await pool.query<VisibilityTarget>(`
-    SELECT c.visibilidad, ca.id_instructor, ca.creador_rol, ca.creador_id
-    FROM cursos_agendados ca
-    JOIN cursos c ON c.id_curso = ca.id_curso
-    WHERE ca.id_curso_agendado = $1
-  `, [eventId])
-  const target = result.rows[0]
-  if (!target) return
-  if (!seesClassFully(target, viewer, await viewerIsWushu(pool, viewer.studentId))) {
-    throw new ApiError(403, 'Esta clase no está disponible para tu cuenta.')
-  }
-}
-
 export type RoomInput = {
   nombre: string
 }
@@ -157,7 +101,7 @@ export type RoomPatch = {
 type RecurrenceRow = {
   id_horario_recurrente: number
   id_curso: number
-  id_instructor: number
+  id_instructor: number | null
   id_sala: number | null
   dia_semana: number
   hora_inicio: string
@@ -220,7 +164,8 @@ function validateEventInterval(startAt: string, endAt: string) {
   return { start, end }
 }
 
-async function assertCourseAndInstructor(client: PoolClient, courseId: number, instructorId: number, habitualOnly = false, allowInactiveInstructor = false) {
+/** El instructor solo se comprueba si se está poniendo uno: una clase puede seguir sin instructor mientras se cambia otra cosa. */
+async function assertCourseAndInstructor(client: PoolClient, courseId: number, newInstructorId: number | null, habitualOnly = false) {
   const course = await client.query<{ tipo_curso: string }>(
     'SELECT tipo_curso FROM cursos WHERE id_curso = $1',
     [courseId],
@@ -229,11 +174,12 @@ async function assertCourseAndInstructor(client: PoolClient, courseId: number, i
   if (habitualOnly && course.rows[0].tipo_curso !== 'HABITUAL') {
     throw new ApiError(400, 'Solo se pueden crear horarios recurrentes para clases habituales.')
   }
-  const instructor = await client.query(
-    'SELECT id_instructor FROM instructores WHERE id_instructor = $1 AND ($2::boolean OR activo IS NULL OR activo = TRUE)',
-    [instructorId, allowInactiveInstructor],
-  )
-  if (!instructor.rows[0]) throw new ApiError(404, 'No se encontró un instructor activo.')
+  if (newInstructorId !== null && !await isActiveInstructor(client, newInstructorId)) throw new ApiError(404, 'No se encontró un instructor activo.')
+}
+
+async function isActiveInstructor(client: PoolClient, instructorId: number) {
+  const result = await client.query('SELECT 1 FROM instructores WHERE id_instructor = $1 AND activo IS NOT FALSE', [instructorId])
+  return Boolean(result.rows[0])
 }
 
 async function assertActiveRoom(client: PoolClient, roomId: number) {
@@ -519,7 +465,7 @@ export async function listCalendarEvents(pool: Pool, from: string, to: string, r
       )
     ORDER BY ca.fecha_hora, ca.id_curso_agendado
   `, [range.fromTimestamp, range.toTimestamp, roomId ?? null, viewer.studentId, viewer.role, viewer.userId, viewer.instructorId])
-  const wushu = await viewerIsWushu(pool, viewer.studentId)
+  const wushu = await isWushuStudent(pool, viewer.studentId)
   return result.rows.map((row) => presentEvent(row, viewer, wushu))
 }
 
@@ -590,14 +536,17 @@ export async function updateCalendarRoom(pool: Pool, id: number, input: RoomPatc
   }
 }
 
-// La visibilidad de cada curso solo la recibe el admin.
-export async function listCalendarCourses(pool: Pool, includeVisibility = false) {
+/** La visibilidad de cada curso solo la recibe el admin; de los que no puede ver completos, los demás solo reciben el nombre. */
+export async function listCalendarCourses(pool: Pool, viewer: CalendarViewer) {
+  const admin = viewer.role === 'ADMIN'
   const result = await pool.query(`
-    SELECT id_curso, nombre, tema, descripcion, tipo_curso${includeVisibility ? ', visibilidad' : ''}
+    SELECT id_curso, nombre, tema, descripcion, tipo_curso${admin ? ', visibilidad' : ''}
     FROM cursos
     ORDER BY nombre, id_curso
   `)
-  return result.rows
+  if (admin) return result.rows
+  const visible = await visibleCourseIds(pool, viewer)
+  return result.rows.map((course) => (visible.has(String(course.id_curso)) ? course : { ...course, tema: '', descripcion: null }))
 }
 
 export async function createCalendarCourse(pool: Pool, input: CourseInput) {
@@ -632,12 +581,16 @@ export async function updateCalendarCourse(pool: Pool, id: number, input: Course
     return typeof value === 'string' && key !== 'descripcion' ? value.trim() : value
   })
   const assignments = updates.map(([, column], index) => `${column} = $${index + 1}`).join(', ')
-  const result = await pool.query(`
-    UPDATE cursos SET ${assignments}
-    WHERE id_curso = $${values.length + 1}
-    RETURNING id_curso, nombre, tema, descripcion, tipo_curso, visibilidad
-  `, [...values, id])
-  return result.rows[0]
+  return inTransaction(pool, async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
+    const result = await client.query(`
+      UPDATE cursos SET ${assignments}
+      WHERE id_curso = $${values.length + 1}
+      RETURNING id_curso, nombre, tema, descripcion, tipo_curso, visibilidad
+    `, [...values, id])
+    if (input.visibilidad !== undefined) await leaveUnseenClasses(client, { courseId: id })
+    return result.rows[0]
+  })
 }
 
 // Al consultar el calendario (cualquier usuario puede hacerlo) solo se generan
@@ -704,7 +657,7 @@ export async function updateCalendarEvent(pool: Pool, id: number, input: Calenda
     await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
     const existing = await client.query<{
       id_curso: number
-      id_instructor: number
+      id_instructor: number | null
       id_sala: number | null
       fecha_hora: string
       fecha_hora_fin: string
@@ -725,27 +678,31 @@ export async function updateCalendarEvent(pool: Pool, id: number, input: Calenda
     assertCanModify(old, actor)
 
     const courseId = input.courseId ?? Number(old.id_curso)
-    const instructorId = input.instructorId ?? Number(old.id_instructor)
+    const oldInstructorId = old.id_instructor === null ? null : Number(old.id_instructor)
+    const instructorId = input.instructorId ?? oldInstructorId
+    const instructorChanged = instructorId !== oldInstructorId
     const oldRoomId = old.id_sala === null ? null : Number(old.id_sala)
     const roomId = input.roomId === undefined ? oldRoomId : input.roomId
     const startAt = input.startAt ?? old.fecha_hora
     const endAt = input.endAt ?? old.fecha_hora_fin
     const interval = validateEventInterval(startAt, endAt)
     await materializeRules(client, interval.start.slice(0, 10), addDays(interval.end.slice(0, 10), 1))
-    await assertCourseAndInstructor(client, courseId, instructorId, false, !old.activo && instructorId === Number(old.id_instructor))
+    await assertCourseAndInstructor(client, courseId, instructorChanged ? instructorId : null)
     if (roomId !== null && roomId !== oldRoomId) await assertActiveRoom(client, roomId)
     if (old.activo) await assertAvailable(client, roomId, interval.start, interval.end, id)
     await assertLimitFitsEvent(client, id, input.participantLimit)
     const scheduleChanged = courseId !== Number(old.id_curso)
-      || instructorId !== Number(old.id_instructor)
+      || instructorChanged
       || roomId !== oldRoomId
       || interval.start !== normalizeLocalDateTime(old.fecha_hora)
       || interval.end !== normalizeLocalDateTime(old.fecha_hora_fin)
 
-    // Cambiar de instructor abre una solicitud nueva, salvo que el actor se asigne a sí mismo.
+    // Cambiar de instructor abre una solicitud nueva, salvo que el actor se asigne a sí mismo o que el admin
+    // cubra una clase que se había quedado sin instructor: ahí queda puesto, para que nadie deje de verla.
     let nextState: 'PENDIENTE' | 'ACEPTADO' | null = null
-    if (instructorId !== Number(old.id_instructor)) {
-      nextState = actor.role === 'INSTRUCTOR' && actor.instructorId === instructorId ? 'ACEPTADO' : 'PENDIENTE'
+    if (instructorChanged) {
+      const covering = actor.role === 'ADMIN' && (oldInstructorId === null || !await isActiveInstructor(client, oldInstructorId))
+      nextState = covering || (actor.role === 'INSTRUCTOR' && actor.instructorId === instructorId) ? 'ACEPTADO' : 'PENDIENTE'
       if (nextState === 'PENDIENTE' && old.activo) {
         const enrolled = await client.query(
           "SELECT 1 FROM participaciones_evento WHERE id_curso_agendado = $1 AND rol = 'ALUMNO' LIMIT 1",
@@ -773,6 +730,7 @@ export async function updateCalendarEvent(pool: Pool, id: number, input: Calenda
     `, [id, courseId, instructorId, roomId, interval.start, interval.end, scheduleChanged,
       input.participantLimit !== undefined, input.participantLimit ?? null, input.showAttendeeCount ?? null,
       input.description !== undefined, input.description?.trim() || null, nextState])
+    if (courseId !== Number(old.id_curso)) await leaveUnseenClasses(client, { courseId })
     return result.rows[0]
   })
 }
@@ -871,10 +829,10 @@ export async function restoreCalendarEvent(pool: Pool, id: number, actor: Calend
   return inTransaction(pool, async (client) => {
     await client.query('SELECT pg_advisory_xact_lock($1)', [scheduleLock])
     const result = await client.query<{
-      activo: boolean; id_curso: number; id_instructor: number; id_sala: number | null
+      activo: boolean; id_curso: number; id_sala: number | null
       fecha_hora: string; fecha_hora_fin: string; creador_rol: string | null; creador_id: string | null
     }>(`
-      SELECT activo, id_curso, id_instructor, id_sala, creador_rol, creador_id::text,
+      SELECT activo, id_curso, id_sala, creador_rol, creador_id::text,
              to_char(fecha_hora, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora,
              to_char(fecha_hora_fin, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora_fin
       FROM cursos_agendados WHERE id_curso_agendado = $1 AND NOT oculto_calendario FOR UPDATE
@@ -884,7 +842,8 @@ export async function restoreCalendarEvent(pool: Pool, id: number, actor: Calend
     assertCanModify(event, actor)
     if (event.activo) throw new ApiError(409, 'La actividad ya está activa.')
     await materializeRules(client, event.fecha_hora.slice(0, 10), addDays(event.fecha_hora_fin.slice(0, 10), 1))
-    await assertCourseAndInstructor(client, Number(event.id_curso), Number(event.id_instructor))
+    // Si su instructor ya no está, vuelve «sin instructor» y sale en Gestión para ponerle otro.
+    await assertCourseAndInstructor(client, Number(event.id_curso), null)
     if (event.id_sala !== null) await assertActiveRoom(client, Number(event.id_sala))
     await assertAvailable(client, event.id_sala === null ? null : Number(event.id_sala), event.fecha_hora, event.fecha_hora_fin, id)
     await client.query(`
@@ -1070,7 +1029,9 @@ export async function updateRecurringRule(pool: Pool, id: number, input: Recurre
     assertCanModify(old, actor)
 
     const courseId = input.courseId ?? Number(old.id_curso)
-    const instructorId = input.instructorId ?? Number(old.id_instructor)
+    const oldInstructorId = old.id_instructor === null ? null : Number(old.id_instructor)
+    const instructorId = input.instructorId ?? oldInstructorId
+    const instructorChanged = instructorId !== oldInstructorId
     const oldRoomId = old.id_sala === null ? null : Number(old.id_sala)
     const roomId = input.roomId === undefined ? oldRoomId : input.roomId
     const weekday = input.weekdays?.[0] ?? Number(old.dia_semana)
@@ -1082,7 +1043,7 @@ export async function updateRecurringRule(pool: Pool, id: number, input: Recurre
     if (!validDate(startsOn) || (endsOn && !validDate(endsOn))) throw new ApiError(400, 'La vigencia del horario contiene una fecha inválida.')
     if (endsOn && endsOn < startsOn) throw new ApiError(400, 'La fecha de fin debe ser posterior a la fecha de inicio.')
     if (!Number.isInteger(weekday) || weekday < 1 || weekday > 7) throw new ApiError(400, 'El día de la semana debe estar entre 1 y 7.')
-    await assertCourseAndInstructor(client, courseId, instructorId, true)
+    await assertCourseAndInstructor(client, courseId, instructorChanged ? instructorId : null, true)
     if (roomId !== null && roomId !== oldRoomId) await assertActiveRoom(client, roomId)
     const limit = input.participantLimit === undefined
       ? (old.limite_participantes === null ? null : Number(old.limite_participantes))
@@ -1160,6 +1121,7 @@ export async function updateRecurringRule(pool: Pool, id: number, input: Recurre
       ? addDays(endsOn, 1)
       : addDays(startsOn, materializationDays + 1)
     const occurrencesCreated = await materializeRules(client, startsOn, endDate, new Set([id]))
+    if (courseId !== Number(old.id_curso)) await leaveUnseenClasses(client, { courseId })
     return { id_horario_recurrente: id, occurrencesCreated }
   })
 }
@@ -1190,7 +1152,9 @@ export async function cancelRecurringRule(pool: Pool, id: number, actor: Calenda
   })
 }
 
-export async function listRecurringRules(pool: Pool, actor: CalendarActor) {
+/** Los horarios de una clase que no puede ver completa llegan con el curso, el día y la hora, como en el calendario. */
+export async function listRecurringRules(pool: Pool, viewer: CalendarViewer) {
+  const wushu = await isWushuStudent(pool, viewer.studentId)
   const result = await pool.query(`
     SELECT hr.id_horario_recurrente, hr.id_curso, c.nombre AS curso_nombre,
            c.tipo_curso, hr.id_instructor, i.nombre AS instructor_nombre, COALESCE(NOT i.activo, TRUE) AS sin_instructor,
@@ -1198,15 +1162,19 @@ export async function listRecurringRules(pool: Pool, actor: CalendarActor) {
            hr.dia_semana, hr.hora_inicio::text, hr.hora_fin::text,
            hr.fecha_inicio::text, hr.fecha_fin::text, hr.activo,
            hr.limite_participantes, hr.mostrar_asistentes,
-           hr.creador_rol, hr.creador_id::text AS creador_id
+           hr.creador_rol, hr.creador_id::text AS creador_id, c.visibilidad
     FROM horarios_recurrentes hr
     JOIN cursos c ON c.id_curso = hr.id_curso
     LEFT JOIN instructores i ON i.id_instructor = hr.id_instructor
     LEFT JOIN salas s ON s.id_sala = hr.id_sala
     ORDER BY hr.dia_semana, hr.hora_inicio
   `)
-  return result.rows.map(({ creador_rol: creatorRole, creador_id: creatorId, ...rule }) => ({
-    ...rule,
-    puede_modificar: ownsRecord(creatorRole, creatorId, actor),
-  }))
+  return result.rows.map((row) => {
+    const { creador_rol: creatorRole, creador_id: creatorId, visibilidad: _visibility, ...rule } = row
+    if (seesClassFully(row, viewer, wushu)) return { ...rule, puede_modificar: ownsRecord(creatorRole, creatorId, viewer), restringida: false }
+    return {
+      ...rule, id_instructor: null, instructor_nombre: null, sin_instructor: false, id_sala: null, sala_nombre: null,
+      limite_participantes: null, mostrar_asistentes: false, puede_modificar: false, restringida: true,
+    }
+  })
 }

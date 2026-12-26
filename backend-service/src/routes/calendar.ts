@@ -3,10 +3,10 @@ import type { Pool } from 'pg'
 import { z } from 'zod'
 
 import { mayManageSchedule, mayManageSchoolData, requireRole, requireUser, Roles, type SessionUser } from '../domain/auth.js'
+import { assertSeesClassFully } from '../domain/class-visibility.js'
 import { ApiError } from '../errors.js'
 import { joinEvent, leaveEvent, listEventParticipants } from '../agenda/participation-service.js'
 import {
-  assertSeesClassFully,
   acknowledgeCancellationNotice,
   acknowledgeEventResponse,
   calendarActor,
@@ -169,7 +169,7 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
 
   app.get('/courses', readLimit, async (request) => {
     const user = requireUser(request)
-    return listCalendarCourses(pool, user.role === Roles.ADMIN)
+    return listCalendarCourses(pool, viewerOf(user))
   })
 
   app.post<{ Body: unknown }>('/courses', writeLimit, async (request, reply) => {
@@ -288,7 +288,7 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
   app.get('/recurring-rules', readLimit, async (request) => {
     const user = requireUser(request)
     if (!mayManageSchedule(user.role)) throw new ApiError(403, 'Solo administradores e instructores pueden gestionar horarios habituales.')
-    return listRecurringRules(pool, calendarActor(user))
+    return listRecurringRules(pool, viewerOf(user))
   })
 
   app.post<{ Body: unknown }>('/recurring-rules', writeLimit, async (request, reply) => {

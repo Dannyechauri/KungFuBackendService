@@ -9,7 +9,7 @@ import {
   approveElective, assignElective, exemptMandatoryForm, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective, removeFromCurriculum,
 } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
-import { seesClassFully, viewerIsWushu } from '../agenda/calendar-service.js'
+import { isWushuStudent, leaveUnseenClasses, seesClassFully } from '../domain/class-visibility.js'
 import { knownFormBeltColumns, knownFormBeltJoin } from '../domain/known-form-belt.js'
 import { listSchoolTexts, saveTranslations } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
@@ -72,7 +72,7 @@ function withoutColumns(row: Row, hidden: ReadonlySet<string>): Row {
 const electiveId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const languageCode = z.string().regex(/^[a-z]{2}$/u)
 const translationsInput = z.object({
-  changes: z.array(z.object({ original: z.string().trim().min(1).max(4000), text: z.string().trim().max(4000).nullable() }).strict()).min(1).max(300),
+  changes: z.array(z.object({ original: z.string().min(1).max(4000).refine((value) => value.trim() !== ''), text: z.string().trim().max(4000).nullable() }).strict()).min(1).max(300),
 }).strict()
 const electiveInput = z.object({ gradeId: electiveId, formId: electiveId }).strict()
 const exemptionInput = z.object({ gradeId: electiveId, formId: electiveId, substituteFormId: electiveId.nullish() }).strict()
@@ -252,7 +252,6 @@ function assertCanRead(user: SessionUser | null, tableName: string) {
 function assertCanMutate(user: SessionUser, tableName: string, operation: 'create' | 'update' | 'delete') {
   if (blockedAllMutationTables.has(tableName)) throw new ApiError(403, 'No se permite modificar esta tabla.')
   if (user.role === Roles.ADMIN) return
-  if (user.role === Roles.INSTRUCTOR && tableName === 'alumno_forma' && operation === 'delete') return
   if (operation !== 'update' && selfServiceTables.has(tableName)) return
   throw new ApiError(403, 'No tiene permisos para modificar estos datos.')
 }
@@ -410,11 +409,28 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
     return saved ? withoutPasswordHash(saved) : undefined
   }
 
-  const result = await pool.query<Row>(
-    `INSERT INTO ${quoteIdentifier(tableName)} (${names.map(quoteIdentifier).join(', ')}) VALUES (${placeholders.join(', ')}) RETURNING *`,
-    values,
-  )
-  return result.rows[0] ? withoutPasswordHash(result.rows[0]) : undefined
+  return inTransaction(pool, async (client) => {
+    const result = await client.query<Row>(
+      `INSERT INTO ${quoteIdentifier(tableName)} (${names.map(quoteIdentifier).join(', ')}) VALUES (${placeholders.join(', ')}) RETURNING *`,
+      values,
+    )
+    if (!result.rows[0]) return undefined
+    await afterSaving(client, tableName, data, result.rows[0])
+    return withoutPasswordHash(result.rows[0])
+  })
+}
+
+/** Lo que arrastra guardar una fila, en la misma transacción. */
+async function afterSaving(client: PoolClient, tableName: string, data: Row, row: Row) {
+  // Quien deja de ver unas clases sale de las futuras.
+  if (tableName === 'alumnos' && (data.es_wushu !== undefined || data.es_instructor !== undefined)) await leaveUnseenClasses(client, { studentId: Number(row.id_alumno) })
+  if (tableName === 'cursos' && data.visibilidad !== undefined) await leaveUnseenClasses(client, { courseId: Number(row.id_curso) })
+  // Una forma que pasa a obligatoria de un cinturón deja de contar como optativa de ese cinturón: queda el
+  // hueco para elegir otra. Lo aprendido no se toca.
+  if (tableName === 'grado_forma' && row.es_opcional === false) {
+    const freed = await client.query<{ id_alumno: string }>('DELETE FROM alumno_forma_optativa WHERE id_grado = $1 AND id_forma = $2 RETURNING id_alumno::text', [row.id_grado, row.id_forma])
+    if (freed.rowCount) await client.query('DELETE FROM avisos_curriculo_completo WHERE id_alumno = ANY($1::bigint[]) AND fecha_confirmacion IS NULL', [freed.rows.map((item) => item.id_alumno)])
+  }
 }
 
 async function updateRow(pool: Pool, tableName: string, id: string, payload: Row, user: SessionUser) {
@@ -455,7 +471,8 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
     }
     await updateCalendarEvent(pool, Number(id), {
       courseId: Number(payload.id_curso ?? row.id_curso),
-      instructorId: Number(payload.id_instructor ?? row.id_instructor),
+      // «Sin asignar» en una que se quedó sin instructor: se deja como está.
+      ...(isBlank(payload.id_instructor) ? {} : { instructorId: Number(payload.id_instructor) }),
       ...(payload.id_sala === undefined
         ? {}
         : { roomId: payload.id_sala === null || payload.id_sala === '' ? null : Number(payload.id_sala) }),
@@ -472,7 +489,7 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
   if (tableName === 'horarios_recurrentes') {
     const patch = {
       ...(payload.id_curso === undefined ? {} : { courseId: Number(payload.id_curso) }),
-      ...(payload.id_instructor === undefined ? {} : { instructorId: Number(payload.id_instructor) }),
+      ...(isBlank(payload.id_instructor) ? {} : { instructorId: Number(payload.id_instructor) }),
       ...(payload.id_sala === undefined ? {} : { roomId: payload.id_sala === null || payload.id_sala === '' ? null : Number(payload.id_sala) }),
       ...(payload.dia_semana === undefined ? {} : { weekdays: [Number(payload.dia_semana)] }),
       ...(payload.hora_inicio === undefined ? {} : { startTime: String(payload.hora_inicio) }),
@@ -531,16 +548,19 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
   const values = names.map((name) => data[name])
   const setClause = names.map((name, index) => `${quoteIdentifier(name)} = $${index + 1}`).join(', ')
   const whereClause = keys.map((key, index) => `${quoteIdentifier(key)}::text = $${names.length + index + 1}`).join(' AND ')
-  const result = await pool.query<Row>(
-    `UPDATE ${quoteIdentifier(tableName)} SET ${setClause} WHERE ${whereClause} RETURNING *`,
-    [...values, ...ids],
-  )
-  if (!result.rows[0]) throw new ApiError(404, 'No se encontró el registro que se quería actualizar.')
-  // Si el administrador cambia la contraseña de un alumno, se cierran sus sesiones abiertas.
-  if (tableName === 'alumnos' && data.password_hash !== undefined) {
-    await pool.query("DELETE FROM api_sessions WHERE role = 'USER' AND user_id::text = $1", [ids[0]])
-  }
-  return withoutPasswordHash(result.rows[0])
+  return inTransaction(pool, async (client) => {
+    const result = await client.query<Row>(
+      `UPDATE ${quoteIdentifier(tableName)} SET ${setClause} WHERE ${whereClause} RETURNING *`,
+      [...values, ...ids],
+    )
+    if (!result.rows[0]) throw new ApiError(404, 'No se encontró el registro que se quería actualizar.')
+    // Si el administrador cambia la contraseña de un alumno, se cierran sus sesiones abiertas.
+    if (tableName === 'alumnos' && data.password_hash !== undefined) {
+      await client.query("DELETE FROM api_sessions WHERE role = 'USER' AND user_id::text = $1", [ids[0]])
+    }
+    await afterSaving(client, tableName, data, result.rows[0])
+    return withoutPasswordHash(result.rows[0])
+  })
 }
 
 async function instructorHasAssignments(db: Pool | PoolClient, instructorId: string) {
@@ -729,7 +749,7 @@ async function withoutRestrictedClassDetails(pool: Pool, user: SessionUser | nul
   const courses = await pool.query<{ id_curso: string; visibilidad: string }>('SELECT id_curso::text, visibilidad FROM cursos')
   const visibility = new Map(courses.rows.map((course) => [course.id_curso, course.visibilidad]))
   const viewer = { role: user.role, studentId: user.studentId ?? null, userId: user.userId, instructorId: user.instructorId ?? null }
-  const wushu = await viewerIsWushu(pool, viewer.studentId)
+  const wushu = await isWushuStudent(pool, viewer.studentId)
   return rows.map((row) => {
     const target = { visibilidad: visibility.get(String(row.id_curso)), id_instructor: row.id_instructor, creador_rol: (row.creador_rol as string | null) ?? null, creador_id: (row.creador_id as string | number | null) ?? null }
     if (seesClassFully(target, viewer, wushu)) return row

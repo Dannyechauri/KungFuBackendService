@@ -114,7 +114,7 @@ export async function joinEvent(
     const seriesRules = await client.query<{ id_horario_recurrente: number }>(`
       SELECT id_horario_recurrente
       FROM horarios_recurrentes
-      WHERE activo = TRUE AND id_curso = $1 AND id_instructor = $2
+      WHERE activo = TRUE AND id_curso = $1 AND id_instructor IS NOT DISTINCT FROM $2
         AND id_sala IS NOT DISTINCT FROM $3
         AND hora_inicio = $4::time AND hora_fin = $5::time
         AND fecha_inicio = $6::date AND fecha_fin IS NOT DISTINCT FROM $7::date
@@ -172,7 +172,7 @@ export async function leaveEvent(pool: Pool, participant: Participant, eventId: 
       FROM horarios_recurrentes selected
       JOIN horarios_recurrentes sibling
         ON sibling.activo = TRUE AND sibling.id_curso = selected.id_curso
-        AND sibling.id_instructor = selected.id_instructor
+        AND sibling.id_instructor IS NOT DISTINCT FROM selected.id_instructor
         AND sibling.id_sala IS NOT DISTINCT FROM selected.id_sala
         AND sibling.hora_inicio = selected.hora_inicio AND sibling.hora_fin = selected.hora_fin
         AND sibling.fecha_inicio = selected.fecha_inicio

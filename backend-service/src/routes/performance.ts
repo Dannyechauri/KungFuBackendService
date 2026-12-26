@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { createPerformanceRecord, respondToPerformanceConfirmation, resolvePerformanceAsAdmin } from '../agenda/performance-service.js'
 import { getPerformanceRankings } from '../agenda/performance-ranking-service.js'
 import { ApiError } from '../errors.js'
+import { isWushuStudent } from '../domain/class-visibility.js'
 import { requireUser, Roles } from '../domain/auth.js'
 
 type PerformanceRoutesOptions = { pool: Pool; schoolToday?: () => string }
@@ -43,8 +44,7 @@ export const performanceRoutes: FastifyPluginAsync<PerformanceRoutesOptions> = a
   app.get('/forms', readLimit, async (request) => {
     const user = requireUser(request)
     if (user.studentId === null) return []
-    const wushu = await pool.query<{ es_wushu: boolean }>('SELECT es_wushu FROM alumnos WHERE id_alumno = $1', [user.studentId])
-    if (!wushu.rows[0]?.es_wushu) return []
+    if (!await isWushuStudent(pool, user.studentId)) return []
     const result = await pool.query<{
       id_forma: string
       nombre: string

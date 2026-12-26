@@ -2219,7 +2219,9 @@ describe('agenda API', () => {
         method: 'PATCH', url: `/api/calendar/events/${eventId}`, headers: authHeaders(adminCookie),
         payload: { description: 'Sesión pendiente de revisión' },
       })).statusCode).toBe(200)
-      expect((await restore(adminCookie)).statusCode).toBe(404)
+      // Aunque su instructor ya no esté: vuelve «sin instructor», para ponerle otro desde Gestión.
+      expect((await restore(adminCookie)).statusCode).toBe(200)
+      expect((await app.inject({ method: 'POST', url: `/api/calendar/events/${eventId}/cancel`, headers: authHeaders(adminCookie) })).statusCode).toBe(200)
     } finally {
       await pool.query('UPDATE instructores SET activo = TRUE WHERE id_instructor = $1', [ids.instructor])
     }
@@ -2848,7 +2850,7 @@ describe('agenda API', () => {
 })
 
 describe('student forms on grade changes', () => {
-  it('adds prior mandatory forms on assignment and preserves forms manually removed by instructors', async () => {
+  it('adds prior mandatory forms on assignment and preserves forms manually removed by the admin', async () => {
     const suffix = randomUUID().slice(0, 8)
     // Estilo propio: las formas obligatorias de los grados de otras pruebas no deben contar aquí.
     const ownStyle = await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo formas ${suffix}`])
@@ -2909,13 +2911,14 @@ describe('student forms on grade changes', () => {
     )
     expect(knownAfterCreate.rows.map((form) => Number(form.id_forma))).toEqual([lowerForm])
 
-    const { cookie: instructorCookie } = await login('instructor@test.invalid')
-    const removedLower = await app.inject({
+    // Lo que alguien sabe solo lo corrige el admin, no los instructores.
+    const removeLower = async (session: string) => (await app.inject({
       method: 'DELETE',
       url: `/api/database/tables/alumno_forma/rows/${studentId},${lowerForm}`,
-      headers: authHeaders(instructorCookie),
-    })
-    expect(removedLower.statusCode).toBe(200)
+      headers: authHeaders(session),
+    })).statusCode
+    expect(await removeLower(await sessionCookie('instructor@test.invalid'))).toBe(403)
+    expect(await removeLower(await sessionCookie('admin@test.invalid'))).toBe(200)
 
     const promoted = await app.inject({
       method: 'PUT',
@@ -2933,7 +2936,7 @@ describe('student forms on grade changes', () => {
     const removedMiddle = await app.inject({
       method: 'DELETE',
       url: `/api/database/tables/alumno_forma/rows/${studentId},${middleForm}`,
-      headers: authHeaders(instructorCookie),
+      headers: authHeaders(cookie),
     })
     expect(removedMiddle.statusCode).toBe(200)
 
@@ -3012,42 +3015,42 @@ describe('student forms on grade changes', () => {
   })
 })
 
-describe('elective forms per student', () => {
-  // Escenario propio: un estilo con tres cinturones (dos superados y el actual) y otro estilo.
-  async function electiveScenario() {
-    const suffix = randomUUID().slice(0, 8)
-    const style = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo optativas ${suffix}`])).rows[0]!.id_estilo)
-    const otherStyle = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Otro estilo ${suffix}`])).rows[0]!.id_estilo)
-    const grades = (await pool.query<{ id_grado: number }>(`
-      INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo)
-      VALUES ($1, 1, 'Blanco', $5), ($2, 2, 'Amarillo', $5), ($3, 3, 'Naranja', $5), ($4, 4, 'Verde', $5)
-      RETURNING id_grado
-    `, [`Primero ${suffix}`, `Segundo ${suffix}`, `Actual ${suffix}`, `Siguiente ${suffix}`, style])).rows.map((row) => Number(row.id_grado))
-    const [first, second, current, next] = grades as [number, number, number, number]
-    const forms = (await pool.query<{ id_forma: number }>(`
-      INSERT INTO formas (id_estilo, nombre)
-      SELECT CASE WHEN ajena THEN $2::bigint ELSE $1::bigint END, nombre || ' ' || $3
-      FROM unnest(
-        ARRAY['Obligatoria primero', 'Obligatoria siguiente', 'Libre del estilo', 'Ajena uno', 'Ajena dos', 'Ajena tres', 'Obligatoria actual'],
-        ARRAY[FALSE, FALSE, FALSE, TRUE, TRUE, TRUE, FALSE]
-      ) WITH ORDINALITY AS t(nombre, ajena, n)
-      ORDER BY n
-      RETURNING id_forma
-    `, [style, otherStyle, suffix])).rows.map((row) => Number(row.id_forma))
-    const [mandatoryFirst, mandatoryNext, freeOwn, foreignOne, foreignTwo, foreignThree, mandatoryCurrent] = forms as [number, number, number, number, number, number, number]
-    await pool.query(`
-      INSERT INTO grado_forma (id_grado, id_forma, es_opcional)
-      VALUES ($1, $2, FALSE), ($3, $4, FALSE), ($5, $6, FALSE)
-    `, [first, mandatoryFirst, next, mandatoryNext, current, mandatoryCurrent])
-    const email = `optativas-${suffix}@test.invalid`
-    const passwordHash = await bcrypt.hash('test-password-123', 4)
-    const student = Number((await pool.query<{ id_alumno: number }>(`
-      INSERT INTO alumnos (fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
-      VALUES (CURRENT_DATE, TRUE, $1, $2, $3, $4, $5) RETURNING id_alumno
-    `, [current, style, email, passwordHash, `Alumno optativas ${suffix}`])).rows[0]!.id_alumno)
-    return { suffix, style, first, second, current, next, mandatoryFirst, mandatoryNext, freeOwn, foreignOne, foreignTwo, foreignThree, mandatoryCurrent, student, email }
-  }
+// Escenario propio: un estilo con tres cinturones (dos superados y el actual) y otro estilo.
+async function electiveScenario() {
+  const suffix = randomUUID().slice(0, 8)
+  const style = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo optativas ${suffix}`])).rows[0]!.id_estilo)
+  const otherStyle = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Otro estilo ${suffix}`])).rows[0]!.id_estilo)
+  const grades = (await pool.query<{ id_grado: number }>(`
+    INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo)
+    VALUES ($1, 1, 'Blanco', $5), ($2, 2, 'Amarillo', $5), ($3, 3, 'Naranja', $5), ($4, 4, 'Verde', $5)
+    RETURNING id_grado
+  `, [`Primero ${suffix}`, `Segundo ${suffix}`, `Actual ${suffix}`, `Siguiente ${suffix}`, style])).rows.map((row) => Number(row.id_grado))
+  const [first, second, current, next] = grades as [number, number, number, number]
+  const forms = (await pool.query<{ id_forma: number }>(`
+    INSERT INTO formas (id_estilo, nombre)
+    SELECT CASE WHEN ajena THEN $2::bigint ELSE $1::bigint END, nombre || ' ' || $3
+    FROM unnest(
+      ARRAY['Obligatoria primero', 'Obligatoria siguiente', 'Libre del estilo', 'Ajena uno', 'Ajena dos', 'Ajena tres', 'Obligatoria actual'],
+      ARRAY[FALSE, FALSE, FALSE, TRUE, TRUE, TRUE, FALSE]
+    ) WITH ORDINALITY AS t(nombre, ajena, n)
+    ORDER BY n
+    RETURNING id_forma
+  `, [style, otherStyle, suffix])).rows.map((row) => Number(row.id_forma))
+  const [mandatoryFirst, mandatoryNext, freeOwn, foreignOne, foreignTwo, foreignThree, mandatoryCurrent] = forms as [number, number, number, number, number, number, number]
+  await pool.query(`
+    INSERT INTO grado_forma (id_grado, id_forma, es_opcional)
+    VALUES ($1, $2, FALSE), ($3, $4, FALSE), ($5, $6, FALSE)
+  `, [first, mandatoryFirst, next, mandatoryNext, current, mandatoryCurrent])
+  const email = `optativas-${suffix}@test.invalid`
+  const passwordHash = await bcrypt.hash('test-password-123', 4)
+  const student = Number((await pool.query<{ id_alumno: number }>(`
+    INSERT INTO alumnos (fecha_ingreso, activo, id_grado, id_estilo_principal, correo_electronico, password_hash, nombre)
+    VALUES (CURRENT_DATE, TRUE, $1, $2, $3, $4, $5) RETURNING id_alumno
+  `, [current, style, email, passwordHash, `Alumno optativas ${suffix}`])).rows[0]!.id_alumno)
+  return { suffix, style, first, second, current, next, mandatoryFirst, mandatoryNext, freeOwn, foreignOne, foreignTwo, foreignThree, mandatoryCurrent, student, email }
+}
 
+describe('elective forms per student', () => {
   it('starts every belt at 0 electives, so nothing changes until a number is set', async () => {
     const s = await electiveScenario()
     const limits = await pool.query<{ formas_optativas: number }>('SELECT formas_optativas FROM grados WHERE id_estilo = $1', [s.style])
@@ -3362,6 +3365,73 @@ describe('elective forms per student', () => {
   })
 })
 
+describe('electives when the belt, the style or the curriculum change', () => {
+  it('ignores requests that are no longer valid and lets the form be used in the new style', async () => {
+    const s = await electiveScenario()
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie(s.email)
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = $1', [s.first])
+    const other = Number((await pool.query<{ id: string }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo::text AS id', [`Estilo nuevo ${s.suffix}`])).rows[0]!.id)
+    const [lower, upper] = (await pool.query<{ id: string }>("INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo, formas_optativas) VALUES ($1, 1, 'Blanco', $3, 1), ($2, 4, 'Verde', $3, 0) RETURNING id_grado::text AS id", [`Nuevo uno ${s.suffix}`, `Nuevo cuatro ${s.suffix}`, other])).rows.map((row) => Number(row.id)) as [number, number]
+    const update = (payload: object) => app.inject({ method: 'PUT', url: `/api/database/tables/alumnos/rows/${s.student}`, headers: authHeaders(adminCookie), payload })
+    const waiting = async () => (await app.inject({ url: '/api/database/electives/pending', headers: authHeaders(adminCookie) })).json().some((row: { studentId: number }) => row.studentId === s.student)
+    const approve = () => app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives/${s.foreignOne}/approve`, headers: authHeaders(adminCookie) })
+    const isKnown = async (formId: number) => Boolean((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, formId])).rowCount)
+
+    expect((await app.inject({ method: 'POST', url: '/api/me/electives', headers: authHeaders(studentCookie), payload: { gradeId: s.first, formId: s.foreignOne } })).statusCode).toBe(201)
+    expect(await waiting()).toBe(true)
+    // No wushu o de baja: no espera nada del admin. Al volver, sigue ahí.
+    await update({ es_wushu: false })
+    expect(await waiting()).toBe(false)
+    await update({ es_wushu: true })
+    expect(await waiting()).toBe(true)
+
+    // En otro estilo, la petición del anterior ni sale ni se puede aceptar.
+    expect((await update({ id_estilo_principal: other, id_grado: upper })).statusCode).toBe(200)
+    expect(await waiting()).toBe(false)
+    expect((await approve()).statusCode).toBe(404)
+    expect(await isKnown(s.foreignOne)).toBe(false)
+    // Y la forma se puede elegir en un cinturón de su estilo nuevo.
+    const candidates = (await app.inject({ url: `/api/database/students/${s.student}/electives/candidates?gradeId=${lower}`, headers: authHeaders(adminCookie) })).json()
+    expect(candidates.map((row: { formId: number }) => row.formId)).toContain(s.foreignOne)
+    expect((await app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives`, headers: authHeaders(adminCookie), payload: { gradeId: lower, formId: s.foreignOne } })).statusCode).toBe(201)
+    expect(await isKnown(s.foreignOne)).toBe(true)
+  })
+
+  it('does not count a form twice when it becomes mandatory in the belt where it was an elective', async () => {
+    const s = await electiveScenario()
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = $1', [s.current])
+    const assign = (formId: number) => app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives`, headers: authHeaders(adminCookie), payload: { gradeId: s.current, formId } })
+    const ready = async () => (await listExamReadyFor(adminCookie)).some((row: { id_alumno: string }) => row.id_alumno === String(s.student))
+    const row = `/api/database/tables/grado_forma/rows`
+    expect((await assign(s.foreignOne)).statusCode).toBe(201)
+    await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE), ($1, $3, CURRENT_DATE)', [s.student, s.foreignOne, s.mandatoryCurrent])
+    expect(await ready()).toBe(true)
+
+    // Como opcional no cambia nada; al hacerla obligatoria deja de ser su optativa y queda el hueco.
+    expect((await app.inject({ method: 'POST', url: row, headers: authHeaders(adminCookie), payload: { id_grado: s.current, id_forma: s.foreignOne, es_opcional: true } })).statusCode).toBe(200)
+    expect(await ready()).toBe(true)
+    expect((await app.inject({ method: 'PUT', url: `${row}/${s.current},${s.foreignOne}`, headers: authHeaders(adminCookie), payload: { es_opcional: false } })).statusCode).toBe(200)
+    expect(await ready()).toBe(false)
+    expect((await assign(s.foreignTwo)).statusCode).toBe(201)
+    expect(await ready()).toBe(false)
+    await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)', [s.student, s.foreignTwo])
+    expect(await ready()).toBe(true)
+  })
+
+  it('records as known, on promotion, a mandatory form that was removed and learnt again', async () => {
+    const s = await electiveScenario()
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const known = async () => Boolean((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, s.mandatoryCurrent])).rowCount)
+    await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)', [s.student, s.mandatoryCurrent])
+    expect((await app.inject({ method: 'DELETE', url: `/api/database/tables/alumno_forma/rows/${s.student},${s.mandatoryCurrent}`, headers: authHeaders(adminCookie) })).statusCode).toBe(200)
+    await pool.query('INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje) VALUES ($1, $2, 100)', [s.student, s.mandatoryCurrent])
+    expect((await app.inject({ method: 'PUT', url: `/api/database/tables/alumnos/rows/${s.student}`, headers: authHeaders(adminCookie), payload: { id_grado: s.next } })).statusCode).toBe(200)
+    expect(await known()).toBe(true)
+  })
+})
+
 describe('wushu and non-wushu users', () => {
   it('starts a new account as wushu only with a belt or a style, with or without belts, unless the type is given', async () => {
     const suffix = randomUUID().slice(0, 8)
@@ -3556,7 +3626,81 @@ describe('course visibility by user type', () => {
   })
 })
 
+describe('students who can no longer see a class', () => {
+  it('leave its future classes and series when the course or their own type changes, and free the seat', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie('student@test.invalid')
+    const otherInstructorCookie = await sessionCookie('instructor2@test.invalid')
+    const course = Number((await app.inject({ method: 'POST', url: '/api/calendar/courses', headers: authHeaders(adminCookie), payload: { nombre: `Se restringe ${randomUUID().slice(0, 6)}`, tema: 'Tema reservado', descripcion: 'Texto reservado', tipo_curso: 'HABITUAL' } })).json().id_curso)
+    const rule = Number((await pool.query<{ id: string }>(`
+      INSERT INTO horarios_recurrentes (id_curso, id_instructor, id_sala, dia_semana, hora_inicio, hora_fin, fecha_inicio, limite_participantes)
+      VALUES ($1, $2, $3, 2, '06:00', '06:45', DATE '2095-03-01', 1) RETURNING id_horario_recurrente::text AS id
+    `, [course, ids.instructor, ids.secondRoom])).rows[0]!.id)
+    const range = '/api/calendar/events?from=2095-03-01T00:00&to=2095-03-31T00:00'
+    const classes = async (cookie: string) => (await app.inject({ url: range, headers: authHeaders(cookie) })).json().filter((row: { id_curso: string }) => Number(row.id_curso) === course)
+    const enrolled = async () => (await pool.query<{ series: number; clases: number }>(`
+      SELECT (SELECT count(*)::int FROM participaciones_serie WHERE id_horario_recurrente = $1) AS series,
+             (SELECT count(*)::int FROM participaciones_evento pe JOIN cursos_agendados ca USING (id_curso_agendado) WHERE ca.id_horario_recurrente = $1) AS clases
+    `, [rule])).rows[0]!
+    const show = (visibilidad: string) => app.inject({ method: 'PATCH', url: `/api/calendar/courses/${course}`, headers: authHeaders(adminCookie), payload: { visibilidad } })
+    const setType = (value: boolean) => app.inject({ method: 'PUT', url: `/api/database/tables/alumnos/rows/${ids.student}`, headers: authHeaders(adminCookie), payload: { es_wushu: value } })
+    const joinAll = async () => {
+      const [first] = await classes(studentCookie)
+      const joined = await app.inject({ method: 'POST', url: `/api/calendar/events/${first.id_curso_agendado}/participation`, headers: authHeaders(studentCookie), payload: { scope: 'series', role: 'ALUMNO' } })
+      expect(joined.statusCode, joined.body).toBe(200)
+      expect((await enrolled()).series).toBe(1)
+      expect((await enrolled()).clases).toBeGreaterThan(1)
+    }
+
+    try {
+      await joinAll()
+      // Un cambio que no le quita la clase no le toca.
+      expect((await show('WUSHU')).statusCode).toBe(200)
+      expect((await enrolled()).series).toBe(1)
+      expect((await show('NO_WUSHU')).statusCode).toBe(200)
+      expect(await enrolled()).toEqual({ series: 0, clases: 0 })
+      // La plaza queda libre y las fechas nuevas ya no le apuntan.
+      expect((await classes(adminCookie)).every((row: { completo: boolean }) => !row.completo)).toBe(true)
+
+      // Igual si cambia el alumno, también desde Datos.
+      await show('WUSHU')
+      await joinAll()
+      expect((await setType(false)).statusCode).toBe(200)
+      expect(await enrolled()).toEqual({ series: 0, clases: 0 })
+      await setType(true)
+      await joinAll()
+      expect((await app.inject({ method: 'PUT', url: `/api/database/tables/cursos/rows/${course}`, headers: authHeaders(adminCookie), payload: { visibilidad: 'NADIE' } })).statusCode).toBe(200)
+      expect(await enrolled()).toEqual({ series: 0, clases: 0 })
+
+      // «Nadie»: en los horarios, otro instructor solo ve el día y la hora; quien la da y el admin, todo.
+      const ruleFor = async (cookie: string) => (await app.inject({ url: '/api/calendar/recurring-rules', headers: authHeaders(cookie) })).json().find((row: { id_horario_recurrente: string }) => Number(row.id_horario_recurrente) === rule)
+      expect(await ruleFor(otherInstructorCookie)).toMatchObject({ restringida: true, instructor_nombre: null, id_instructor: null, sala_nombre: null, limite_participantes: null, dia_semana: 2, hora_inicio: '06:00:00' })
+      for (const cookie of [adminCookie, await sessionCookie('instructor@test.invalid')]) expect(await ruleFor(cookie)).toMatchObject({ restringida: false, instructor_nombre: 'Instructor test', sala_nombre: expect.any(String) })
+      expect(await ruleFor(adminCookie)).not.toHaveProperty('visibilidad')
+      // Y el tema y la descripción del curso no se envían a quien no lo ve.
+      const courseFor = async (cookie: string) => (await app.inject({ url: '/api/calendar/courses', headers: authHeaders(cookie) })).json().find((row: { id_curso: string }) => Number(row.id_curso) === course)
+      for (const cookie of [studentCookie, otherInstructorCookie]) expect(await courseFor(cookie)).toMatchObject({ tema: '', descripcion: null })
+      expect(await courseFor(adminCookie)).toMatchObject({ tema: 'Tema reservado', descripcion: 'Texto reservado' })
+    } finally {
+      await setType(true)
+      await removeTestClasses([], [rule])
+    }
+  })
+})
+
 describe('translations of the school texts', () => {
+  it('finds the translation of a text that ends with a line break', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const original = `Salto ${randomUUID().slice(0, 6)}.`
+    await pool.query('INSERT INTO formas (id_estilo, nombre, descripcion) VALUES ($1, $2, $3)', [ids.style, `Forma ${original}`, `\n${original}\r\n`])
+    const listed = async () => (await app.inject({ url: '/api/database/translations/ca', headers: authHeaders(adminCookie) })).json().find((row: { original: string }) => row.original === original)
+    expect(await listed()).toMatchObject({ text: null })
+    for (const sent of [original, `\n${original}\r\n`]) {
+      expect((await app.inject({ method: 'PUT', url: '/api/database/translations/ca', headers: authHeaders(adminCookie), payload: { changes: [{ original: sent, text: 'Salt.' }] } })).statusCode).toBe(200)
+      expect(await listed()).toMatchObject({ text: 'Salt.' })
+    }
+  })
+
   it('lets only the admin edit them, serves them by language and hides those of courses the viewer cannot see', async () => {
     const adminCookie = await sessionCookie('admin@test.invalid')
     const studentCookie = await sessionCookie('student@test.invalid')
@@ -3610,6 +3754,47 @@ describe('translations of the school texts', () => {
 })
 
 describe('classes of deactivated instructors', () => {
+  it('can be joined, edited and covered by the admin with students already enrolled', async () => {
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie('student@test.invalid')
+    const rule = (await pool.query<{ id: string }>(`
+      INSERT INTO horarios_recurrentes (id_curso, id_instructor, id_sala, dia_semana, hora_inicio, hora_fin, fecha_inicio)
+      VALUES ($1, NULL, $2, 4, '06:00', '06:45', DATE '2094-05-01') RETURNING id_horario_recurrente::text AS id
+    `, [ids.habitualCourse, ids.secondRoom])).rows[0]!.id
+    const event = (await pool.query<{ id: string }>(`
+      INSERT INTO cursos_agendados (id_curso, id_instructor, id_sala, fecha_hora, fecha_hora_fin, estado_instructor)
+      VALUES ($1, NULL, $2, TIMESTAMP '2094-05-10 06:00', TIMESTAMP '2094-05-10 06:45', 'ACEPTADO') RETURNING id_curso_agendado::text AS id
+    `, [ids.habitualCourse, ids.secondRoom])).rows[0]!.id
+    const seen = async (cookie: string) => (await app.inject({ url: '/api/calendar/events?from=2094-05-01T00:00&to=2094-05-31T00:00', headers: authHeaders(cookie) })).json() as { id_curso_agendado: string; id_horario_recurrente: string | null; instructor_nombre: string | null; sin_instructor: boolean; id_sala: string }[]
+    const participation = (method: 'POST' | 'DELETE', id: string) => app.inject({ method, url: `/api/calendar/events/${id}/participation${method === 'DELETE' ? '?scope=series' : ''}`, headers: authHeaders(studentCookie), ...(method === 'POST' ? { payload: { scope: 'series', role: 'ALUMNO' } } : {}) })
+    const edit = (path: string, payload: object) => app.inject({ method: 'PATCH', url: `/api/calendar/${path}`, headers: authHeaders(adminCookie), payload })
+
+    try {
+      // Apuntarse a la serie apunta de verdad, y se puede dejar.
+      const first = (await seen(studentCookie)).find((row) => row.id_horario_recurrente === rule)!.id_curso_agendado
+      const joined = await participation('POST', first)
+      expect(joined.statusCode).toBe(200)
+      expect(joined.json().joined.length).toBeGreaterThan(1)
+      expect((await participation('DELETE', first)).statusCode).toBe(200)
+
+      // Cambiar solo la sala, en la clase, en el horario y desde Datos con «Sin asignar».
+      expect((await edit(`events/${event}`, { roomId: ids.primaryRoom })).statusCode).toBe(200)
+      expect((await edit(`recurring-rules/${rule}`, { roomId: ids.primaryRoom })).statusCode).toBe(200)
+      expect((await app.inject({ method: 'PUT', url: `/api/database/tables/cursos_agendados/rows/${event}`, headers: authHeaders(adminCookie), payload: { id_instructor: '', id_sala: ids.secondRoom } })).statusCode).toBe(200)
+      expect((await seen(adminCookie)).find((row) => row.id_curso_agendado === event)).toMatchObject({ sin_instructor: true, id_sala: String(ids.secondRoom) })
+
+      // Con alguien apuntado, el admin pone a otro y queda puesto: el alumno no deja de verla.
+      await pool.query("INSERT INTO participaciones_evento (id_curso_agendado, id_alumno, rol) VALUES ($1, $2, 'ALUMNO')", [event, ids.student])
+      expect((await edit(`events/${event}`, { instructorId: ids.instructor })).statusCode).toBe(200)
+      expect((await seen(studentCookie)).find((row) => row.id_curso_agendado === event)).toMatchObject({ instructor_nombre: 'Instructor test', sin_instructor: false })
+      // Si ya tenía instructor, cambiarlo con gente apuntada sigue sin permitirse.
+      const other = Number((await pool.query<{ id: string }>("SELECT i.id_instructor::text AS id FROM instructores i JOIN alumnos a USING (id_alumno) WHERE a.correo_electronico = 'instructor2@test.invalid'")).rows[0]!.id)
+      expect((await edit(`events/${event}`, { instructorId: other })).statusCode).toBe(409)
+    } finally {
+      await removeTestClasses([event], [rule])
+    }
+  })
+
   it('shows them as «sin instructor» until another one is assigned, lists them for the admin and restores the name on reactivation', async () => {
     const adminCookie = await sessionCookie('admin@test.invalid')
     const studentCookie = await sessionCookie('student@test.invalid')
