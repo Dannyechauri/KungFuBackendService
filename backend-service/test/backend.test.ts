@@ -3363,7 +3363,33 @@ describe('elective forms per student', () => {
 })
 
 describe('wushu and non-wushu users', () => {
-  it('starts every account as wushu and hides the martial curriculum from non-wushu users without deleting it', async () => {
+  it('starts a new account as wushu only with a belt or a style that has them, unless the type is given', async () => {
+    const suffix = randomUUID().slice(0, 8)
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const newStyle = async (name: string) => Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`${name} ${suffix}`])).rows[0]!.id_estilo)
+    const withBelts = await newStyle('Con cinturones')
+    const withoutBelts = await newStyle('Sin cinturones')
+    const grade = Number((await pool.query<{ id_grado: number }>("INSERT INTO grados (nombre, orden_grado, color_cinturon, id_estilo) VALUES ($1, 1, 'Blanco', $2) RETURNING id_grado", [`Alta ${suffix}`, withBelts])).rows[0]!.id_grado)
+    let n = 0
+    const create = async (data: object) => {
+      const response = await app.inject({
+        method: 'POST', url: '/api/database/tables/alumnos/rows', headers: authHeaders(adminCookie),
+        payload: { nombre: `Alta ${suffix} ${++n}`, correo_electronico: `alta-${suffix}-${n}@test.invalid`, fecha_ingreso: '2026-12-26', password_hash: 'test-password-123', ...data },
+      })
+      expect(response.statusCode, response.body).toBeLessThan(300)
+      return response.json().es_wushu
+    }
+    expect(await create({})).toBe(false)
+    expect(await create({ id_estilo_principal: null, id_grado: null })).toBe(false)
+    expect(await create({ id_estilo_principal: withoutBelts })).toBe(false)
+    expect(await create({ id_estilo_principal: withBelts })).toBe(true)
+    expect(await create({ id_estilo_principal: withBelts, id_grado: grade })).toBe(true)
+    // Si se indica, manda lo indicado.
+    expect(await create({ es_wushu: true })).toBe(true)
+    expect(await create({ id_estilo_principal: withBelts, id_grado: grade, es_wushu: false })).toBe(false)
+  })
+
+  it('hides the martial curriculum from non-wushu users without deleting it', async () => {
     const suffix = randomUUID().slice(0, 8)
     const style = Number((await pool.query<{ id_estilo: number }>('INSERT INTO estilos (nombre) VALUES ($1) RETURNING id_estilo', [`Estilo tipo ${suffix}`])).rows[0]!.id_estilo)
     const [current] = (await pool.query<{ id_grado: number }>(`
@@ -3381,8 +3407,8 @@ describe('wushu and non-wushu users', () => {
     await pool.query('INSERT INTO alumno_forma (id_alumno, id_forma, fecha_aprendida) VALUES ($1, $2, CURRENT_DATE)', [student, form])
     await pool.query("INSERT INTO avisos_ascenso (id_alumno, grado_anterior, grado_nuevo, orden_anterior, orden_nuevo) VALUES ($1, 'Antes', 'Después', 0, 1)", [student])
 
-    // Por defecto, wushu: todo igual que antes.
-    expect((await pool.query('SELECT count(*)::int AS n FROM alumnos WHERE NOT es_wushu')).rows[0].n).toBe(0)
+    // Con cinturón entra como wushu.
+    expect((await pool.query('SELECT es_wushu FROM alumnos WHERE id_alumno = $1', [student])).rows[0].es_wushu).toBe(true)
     const studentCookie = await sessionCookie(email)
     const adminCookie = await sessionCookie('admin@test.invalid')
     const profile = async () => (await app.inject({ url: '/api/me/profile', headers: authHeaders(studentCookie) })).json()
