@@ -314,6 +314,40 @@ export async function exemptMandatoryForm(pool: Pool, studentId: number, gradeId
   return { gradeId, formId, substituteFormId }
 }
 
+/**
+ * El admin quita una forma que consta como sabida por error. Si era la optativa de un cinturón superado,
+ * deja de serlo y su hueco queda libre; en el cinturón actual vuelve a quedar pendiente. Las obligatorias
+ * de cinturones superados no se quitan sin más: se exime de ellas, para que conste por qué falta.
+ */
+export async function removeFromCurriculum(pool: Pool, studentId: number, formId: number) {
+  return inTransaction(pool, async (client) => {
+    const student = await client.query('SELECT 1 FROM alumnos WHERE id_alumno = $1 FOR UPDATE', [studentId])
+    if (!student.rowCount) throw new ApiError(404, 'No se encontró el alumno.')
+    const mandatory = await client.query(`
+      SELECT 1
+      FROM alumnos a
+      JOIN grados actual ON actual.id_grado = a.id_grado
+      JOIN grados g ON g.id_estilo = actual.id_estilo AND g.orden_grado < actual.orden_grado
+      JOIN grado_forma gf ON gf.id_grado = g.id_grado AND NOT gf.es_opcional
+      WHERE a.id_alumno = $1 AND gf.id_forma = $2
+    `, [studentId, formId])
+    if (mandatory.rowCount) throw new ApiError(409, 'Es obligatoria de un cinturón ya superado: exímele de ella.')
+    const removed = await client.query('DELETE FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [studentId, formId])
+    if (!removed.rowCount) throw new ApiError(404, 'Esa forma no consta como sabida.')
+    const freed = await client.query<{ id_grado: string }>(`
+      DELETE FROM alumno_forma_optativa o
+      USING alumnos a, grados actual, grados g
+      WHERE o.id_alumno = $1 AND o.id_forma = $2
+        AND a.id_alumno = o.id_alumno AND actual.id_grado = a.id_grado AND g.id_grado = o.id_grado
+        AND g.orden_grado < actual.orden_grado
+      RETURNING o.id_grado::text
+    `, [studentId, formId])
+    // Si aún no ha visto el aviso de currículum completo, ya no es verdad.
+    if (freed.rows[0]) await client.query('DELETE FROM avisos_curriculo_completo WHERE id_alumno = $1 AND fecha_confirmacion IS NULL', [studentId])
+    return { formId, removed: true, freedGradeId: freed.rows[0] ? Number(freed.rows[0].id_grado) : null }
+  })
+}
+
 /** Peticiones de optativas que esperan al admin, las más antiguas primero. */
 export async function listPendingElectiveRequests(pool: Pool): Promise<PendingElectiveRequest[]> {
   const result = await pool.query<{

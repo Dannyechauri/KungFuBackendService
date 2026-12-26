@@ -3260,6 +3260,51 @@ describe('elective forms per student', () => {
     expect(known).not.toContain(s.mandatoryCurrent)
   })
 
+  it('lets only the admin take out of the curriculum any form added by mistake, except mandatory ones of passed belts', async () => {
+    const s = await electiveScenario()
+    const adminCookie = await sessionCookie('admin@test.invalid')
+    const studentCookie = await sessionCookie(s.email)
+    const isKnown = async (formId: number) => Boolean((await pool.query('SELECT 1 FROM alumno_forma WHERE id_alumno = $1 AND id_forma = $2', [s.student, formId])).rowCount)
+    const remove = (formId: number, cookie = adminCookie) => app.inject({ method: 'DELETE', url: `/api/database/students/${s.student}/known-forms/${formId}`, headers: authHeaders(cookie) })
+    const add = (...formIds: number[]) => app.inject({ method: 'POST', url: `/api/database/students/${s.student}/known-forms`, headers: authHeaders(adminCookie), payload: { formIds, learnedOn: '2026-01-10' } })
+    const assign = (gradeId: number, formId: number) => app.inject({ method: 'POST', url: `/api/database/students/${s.student}/electives`, headers: authHeaders(adminCookie), payload: { gradeId, formId } })
+    const slot = async (gradeId: number) => (await app.inject({ url: `/api/database/students/${s.student}/electives`, headers: authHeaders(adminCookie) })).json()
+      .find((row: { gradeId: number }) => row.gradeId === gradeId)
+
+    // Sueltas, del cinturón actual o de uno que aún no tiene: se quitan sin más.
+    expect((await add(s.freeOwn, s.mandatoryCurrent, s.mandatoryNext)).statusCode).toBe(200)
+    expect((await remove(s.freeOwn, studentCookie)).statusCode).toBe(403)
+    expect((await remove(s.freeOwn, await sessionCookie('instructor2@test.invalid'))).statusCode).toBe(403)
+    for (const formId of [s.freeOwn, s.mandatoryCurrent, s.mandatoryNext]) {
+      expect((await remove(formId)).json()).toEqual({ formId, removed: true, freedGradeId: null })
+      expect(await isKnown(formId)).toBe(false)
+    }
+    expect((await remove(s.freeOwn)).statusCode).toBe(404)
+
+    // La optativa de un cinturón superado libera su hueco y retira el aviso de currículum completo sin ver.
+    await pool.query('UPDATE grados SET formas_optativas = 1 WHERE id_grado = ANY($1::bigint[])', [[s.first, s.current]])
+    expect((await assign(s.first, s.foreignOne)).statusCode).toBe(201)
+    const notice = async () => (await app.inject({ url: '/api/me/curriculum-notice', headers: authHeaders(studentCookie) })).json()
+    expect(await notice()).toEqual({ complete: true })
+    expect((await remove(s.foreignOne)).json()).toEqual({ formId: s.foreignOne, removed: true, freedGradeId: s.first })
+    expect(await isKnown(s.foreignOne)).toBe(false)
+    expect((await slot(s.first)).electives).toEqual([])
+    expect(await notice()).toEqual({ complete: false })
+
+    // La del cinturón actual sigue siendo su optativa, pendiente de aprender.
+    expect((await assign(s.current, s.foreignTwo)).statusCode).toBe(201)
+    await add(s.foreignTwo)
+    expect((await remove(s.foreignTwo)).statusCode).toBe(200)
+    expect((await slot(s.current)).electives).toEqual([expect.objectContaining({ formId: s.foreignTwo, known: false })])
+
+    // La obligatoria de un cinturón superado solo sale eximiéndole.
+    expect((await remove(s.mandatoryFirst)).statusCode).toBe(409)
+    expect(await isKnown(s.mandatoryFirst)).toBe(true)
+    // Al subir de cinturón, lo quitado por error del actual vuelve a constar como sabido.
+    await pool.query('UPDATE alumnos SET id_grado = $2 WHERE id_alumno = $1', [s.student, s.next])
+    expect(await isKnown(s.mandatoryCurrent)).toBe(true)
+  })
+
   it('exempts a mandatory form of a passed belt, with its substitute at once or as a gap the student can request', async () => {
     const s = await electiveScenario()
     const adminCookie = await sessionCookie('admin@test.invalid')

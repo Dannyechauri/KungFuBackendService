@@ -6,7 +6,7 @@ import { hashPassword, isBcryptHash, isEmailAvailable, MIN_PASSWORD_LENGTH } fro
 import { currentUser, requireRole, Roles, type SessionUser } from '../domain/auth.js'
 import { inTransaction } from '../db/pool.js'
 import {
-  approveElective, assignElective, exemptMandatoryForm, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective,
+  approveElective, assignElective, exemptMandatoryForm, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective, removeFromCurriculum,
 } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
 import { seesClassFully, viewerIsWushu } from '../agenda/calendar-service.js'
@@ -1070,6 +1070,11 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     // Lo que consta como sabido deja de estar eximido.
     await pool.query('DELETE FROM alumno_forma_omitida WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [studentId, formIds])
     return { added: result.rows.map((row) => row.id_forma), alreadyKnown: formIds.filter((id) => !result.rows.some((row) => row.id_forma === id)) }
+  })
+
+  app.delete<{ Params: { studentId: string; formId: string } }>('/students/:studentId/known-forms/:formId', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    return removeFromCurriculum(pool, parseElectiveId(request.params.studentId), parseElectiveId(request.params.formId))
   })
 
   app.get<{ Params: { tableName: string } }>('/tables/:tableName/columns', readLimit, async (request) => {
