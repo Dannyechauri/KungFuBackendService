@@ -4,7 +4,12 @@ import { z } from 'zod'
 
 import { hashPassword, MIN_PASSWORD_LENGTH, passwordMatches } from '../auth/auth-service.js'
 import { requireUser } from '../domain/auth.js'
+import { acknowledgeCurriculumNotice, hasCurriculumNotice, listElectiveCandidates, listElectiveSlots, requestElective } from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
+import { isWushuStudent } from '../domain/class-visibility.js'
+import { knownFormBeltColumns, knownFormBeltJoin, presentKnownFormBelt, type KnownFormBeltRow } from '../domain/known-form-belt.js'
+import { isBeltForm, saveFormProgress, stopLearningForm } from '../domain/learning-forms.js'
+import { translationsFor } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
 
 type MeRoutesOptions = { pool: Pool }
@@ -13,6 +18,8 @@ const readLimit = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } 
 const writeLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }
 const formId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const progressInput = z.object({ percent: z.number().int().min(0).max(100) }).strict()
+const electiveInput = z.object({ gradeId: formId, formId }).strict()
+const languageCode = z.string().regex(/^[a-z]{2}$/u)
 const passwordInput = z.object({ currentPassword: z.string().min(1), newPassword: z.string().min(1) }).strict()
 
 function parseFormId(value: string) {
@@ -29,6 +36,14 @@ function requireStudentId(request: Parameters<typeof requireUser>[0]) {
 
 /** Ficha propia de alumnos e instructores; siempre se resuelve desde la sesión, nunca por parámetro. */
 export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool }) => {
+  // El currículum marcial (cinturón, formas, avance y optativas) solo es para usuarios wushu. El tipo
+  // no se nombra nunca al usuario: es una decisión de gestión del admin.
+  async function requireWushuStudentId(request: Parameters<typeof requireUser>[0]) {
+    const studentId = requireStudentId(request)
+    if (!await isWushuStudent(pool, studentId)) throw new ApiError(403, 'Esta sección no está disponible para tu cuenta.')
+    return studentId
+  }
+
   app.put<{ Body: unknown }>('/password', writeLimit, async (request) => {
     const user = requireUser(request)
     const parsed = passwordInput.safeParse(request.body ?? {})
@@ -72,6 +87,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
   /** Si el alumno tiene todas las formas obligatorias de su grado para el examen: el grado al que optaría. */
   app.get('/exam', readLimit, async (request) => {
     const studentId = requireStudentId(request)
+    if (!await isWushuStudent(pool, studentId)) return { nextGrade: null }
     const [ready] = await listExamReady(pool, studentId)
     return { nextGrade: ready?.grado_siguiente ?? null }
   })
@@ -147,6 +163,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       fecha_ingreso: string
       activo: boolean
       es_instructor: boolean
+      es_wushu: boolean
       id_grado: string | null
       grado_nombre: string | null
       color_cinturon: string | null
@@ -160,7 +177,7 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
       SELECT a.id_alumno::text, a.nombre, a.correo_electronico,
              to_char(a.fecha_nacimiento, 'YYYY-MM-DD') AS fecha_nacimiento,
              to_char(a.fecha_ingreso, 'YYYY-MM-DD') AS fecha_ingreso,
-             a.activo, a.es_instructor,
+             a.activo, a.es_instructor, a.es_wushu,
              g.id_grado::text, g.nombre AS grado_nombre, g.color_cinturon, g.orden_grado, g.formas_requeridas,
              sp.id_estilo::text AS id_estilo_principal, sp.nombre AS estilo_principal,
              sg.id_estilo::text AS id_estilo_grado, sg.nombre AS estilo_grado
@@ -174,14 +191,16 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     if (!student) throw new ApiError(404, 'Esta cuenta no tiene ficha de alumno')
 
     const [knownForms, gradeForms, instructor] = await Promise.all([
-      pool.query<{ id_forma: string; nombre: string; descripcion: string | null; estilo: string; fecha_aprendida: string }>(`
+      // En el orden en que se aprendieron (y, el mismo día, por cinturón), con el cinturón de cada una.
+      pool.query<{ id_forma: string; nombre: string; descripcion: string | null; estilo: string; fecha_aprendida: string } & KnownFormBeltRow>(`
         SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo,
-               to_char(af.fecha_aprendida, 'YYYY-MM-DD') AS fecha_aprendida
+               to_char(af.fecha_aprendida, 'YYYY-MM-DD') AS fecha_aprendida, ${knownFormBeltColumns}
         FROM alumno_forma af
         JOIN formas f ON f.id_forma = af.id_forma
         JOIN estilos e ON e.id_estilo = f.id_estilo
+        ${knownFormBeltJoin}
         WHERE af.id_alumno = $1
-        ORDER BY e.nombre, af.fecha_aprendida, f.nombre
+        ORDER BY e.nombre, af.fecha_aprendida, cinturon.orden_grado NULLS LAST, f.nombre
       `, [user.studentId]),
       pool.query<{
         id_forma: string
@@ -189,19 +208,40 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         descripcion: string | null
         estilo: string
         es_opcional: boolean
+        es_optativa: boolean
         sabida: boolean
         porcentaje: number | null
         fecha_actualizacion: string | null
       }>(`
-        SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo, gf.es_opcional,
+        -- Obligatorias del grado, las optativas aprobadas del alumno en ese grado (que se envían como
+        -- opcionales para que la app Android las siga mostrando sin cambios) y las opcionales que aprende.
+        WITH formas_grado AS (
+          SELECT gf.id_forma, FALSE AS es_opcional, FALSE AS es_optativa
+          FROM grado_forma gf
+          WHERE gf.id_grado = $2 AND NOT gf.es_opcional
+            -- Las obligatorias eximidas no se le piden: salen aparte, en sus optativas.
+            AND NOT EXISTS (SELECT 1 FROM alumno_forma_omitida x WHERE x.id_alumno = $1 AND x.id_forma = gf.id_forma AND x.id_grado = gf.id_grado)
+            AND NOT EXISTS (
+              SELECT 1 FROM alumno_forma_optativa o
+              WHERE o.id_alumno = $1 AND o.id_forma = gf.id_forma AND o.id_grado = $2 AND o.estado = 'APROBADA'
+            )
+          UNION ALL
+          SELECT o.id_forma, TRUE AS es_opcional, TRUE AS es_optativa
+          FROM alumno_forma_optativa o
+          WHERE o.id_alumno = $1 AND o.id_grado = $2 AND o.estado = 'APROBADA'
+          UNION ALL
+          SELECT p.id_forma, TRUE AS es_opcional, FALSE AS es_optativa
+          FROM alumno_forma_progreso p
+          WHERE p.id_alumno = $1 AND NOT ${isBeltForm('$1', 'p.id_forma')}
+        )
+        SELECT f.id_forma::text, f.nombre, f.descripcion, e.nombre AS estilo, fg.es_opcional, fg.es_optativa,
                EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = f.id_forma) AS sabida,
                p.porcentaje, to_char(p.fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
-        FROM grado_forma gf
-        JOIN formas f ON f.id_forma = gf.id_forma
+        FROM formas_grado fg
+        JOIN formas f ON f.id_forma = fg.id_forma
         JOIN estilos e ON e.id_estilo = f.id_estilo
         LEFT JOIN alumno_forma_progreso p ON p.id_alumno = $1 AND p.id_forma = f.id_forma
-        WHERE gf.id_grado = $2
-        ORDER BY gf.es_opcional, e.nombre, f.nombre
+        ORDER BY fg.es_opcional, NOT fg.es_optativa, e.nombre, f.nombre
       `, [user.studentId, student.id_grado]),
       pool.query<{ id_instructor: string; especialidad: string | null; fecha_contratacion: string | null; activo: boolean; estilos: string[] }>(`
         SELECT i.id_instructor::text, sp.nombre AS especialidad,
@@ -226,11 +266,13 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
         joinedOn: student.fecha_ingreso,
         active: student.activo,
         isInstructor: student.es_instructor,
+        wushu: student.es_wushu,
         mainStyle: student.id_estilo_principal
           ? { id: Number(student.id_estilo_principal), name: student.estilo_principal! }
           : null,
       },
-      grade: student.id_grado
+      // A un usuario no wushu no se le envía el currículum marcial (se conserva en la base de datos).
+      grade: student.es_wushu && student.id_grado
         ? {
           id: Number(student.id_grado),
           name: student.grado_nombre!,
@@ -242,19 +284,21 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
             : null,
         }
         : null,
-      knownForms: knownForms.rows.map((form) => ({
+      knownForms: (student.es_wushu ? knownForms.rows : []).map((form) => ({
         id: Number(form.id_forma),
         name: form.nombre,
         description: form.descripcion,
         style: form.estilo,
         learnedOn: form.fecha_aprendida,
+        belt: presentKnownFormBelt(form),
       })),
-      gradeForms: gradeForms.rows.map((form) => ({
+      gradeForms: (student.es_wushu ? gradeForms.rows : []).map((form) => ({
         id: Number(form.id_forma),
         name: form.nombre,
         description: form.descripcion,
         style: form.estilo,
         optional: form.es_opcional,
+        elective: form.es_optativa,
         known: form.sabida,
         learning: !form.sabida && form.porcentaje !== null
           ? { percent: Number(form.porcentaje), updatedOn: form.fecha_actualizacion }
@@ -270,8 +314,17 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     }
   })
 
+  // Lo que escribe la escuela, en el idioma de quien mira. La web lo usa para traducir lo que pinta.
+  app.get<{ Params: { language: string } }>('/translations/:language', readLimit, async (request) => {
+    const user = requireUser(request)
+    const language = languageCode.safeParse(request.params.language)
+    if (!language.success) throw new ApiError(400, 'Idioma no válido.')
+    return translationsFor(pool, language.data, { role: user.role, studentId: user.studentId ?? null, userId: user.userId, instructorId: user.instructorId ?? null })
+  })
+
   app.get('/promotions', readLimit, async (request) => {
     const studentId = requireStudentId(request)
+    if (!await isWushuStudent(pool, studentId)) return []
     const result = await pool.query(`
       SELECT id_aviso::text, grado_anterior, grado_nuevo,
              to_char(fecha_creacion AT TIME ZONE 'Europe/Madrid', 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_creacion
@@ -301,38 +354,50 @@ export const meRoutes: FastifyPluginAsync<MeRoutesOptions> = async (app, { pool 
     return { acknowledged: true }
   })
 
-  // El alumno marca una forma de su grado como "aprendiendo" y su avance; la forma sabida la registra la administración.
+  // El alumno marca una forma de su grado como "aprendiendo", y el avance de esas y de sus opcionales; la forma sabida la registra la administración.
   app.put<{ Params: { formId: string }; Body: unknown }>('/forms/:formId/progress', writeLimit, async (request) => {
-    const studentId = requireStudentId(request)
+    const studentId = await requireWushuStudentId(request)
     const id = parseFormId(request.params.formId)
     const parsed = progressInput.safeParse(request.body ?? {})
     if (!parsed.success) throw new ApiError(400, 'El avance debe ser un número entero entre 0 y 100.')
 
-    const form = await pool.query<{ sabida: boolean }>(`
-      SELECT EXISTS (SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = gf.id_forma) AS sabida
-      FROM alumnos a
-      JOIN grado_forma gf ON gf.id_grado = a.id_grado AND gf.id_forma = $2
-      WHERE a.id_alumno = $1
-    `, [studentId, id])
-    if (!form.rows[0]) throw new ApiError(404, 'Esa forma no pertenece a tu grado.')
-    if (form.rows[0].sabida) throw new ApiError(409, 'Esa forma ya figura como sabida en tu ficha.')
-
-    const result = await pool.query<{ porcentaje: number; fecha_actualizacion: string }>(`
-      INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje)
-      VALUES ($1, $2, $3)
-      ON CONFLICT (id_alumno, id_forma)
-      DO UPDATE SET porcentaje = EXCLUDED.porcentaje, fecha_actualizacion = CURRENT_TIMESTAMP
-      RETURNING porcentaje, to_char(fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
-    `, [studentId, id, parsed.data.percent])
-    const row = result.rows[0]!
-    return { formId: id, percent: Number(row.porcentaje), updatedOn: row.fecha_actualizacion }
+    return { formId: id, ...await saveFormProgress(pool, studentId, id, parsed.data.percent) }
   })
 
   app.delete<{ Params: { formId: string } }>('/forms/:formId/progress', writeLimit, async (request) => {
-    const studentId = requireStudentId(request)
+    const studentId = await requireWushuStudentId(request)
     const id = parseFormId(request.params.formId)
-    const result = await pool.query('DELETE FROM alumno_forma_progreso WHERE id_alumno = $1 AND id_forma = $2', [studentId, id])
-    if (!result.rowCount) throw new ApiError(404, 'No estabas aprendiendo esa forma.')
-    return { formId: id, removed: true }
+    return stopLearningForm(pool, studentId, id)
+  })
+
+  // Optativas propias: ver los cinturones (superados y actual) con sus huecos, y pedir las de los
+  // cinturones superados para reconstruir el currículum. El hueco queda bloqueado hasta que el admin
+  // acepte o rechace; el alumno no puede cancelar ni cambiar una petición.
+  app.get('/electives', readLimit, async (request) => {
+    return listElectiveSlots(pool, await requireWushuStudentId(request))
+  })
+
+  app.get<{ Querystring: { gradeId?: string } }>('/electives/candidates', readLimit, async (request) => {
+    const studentId = await requireWushuStudentId(request)
+    return listElectiveCandidates(pool, studentId, parseFormId(request.query.gradeId ?? ''))
+  })
+
+  // Aviso único de «currículum marcial completo» (cuando la escuela acepta la última optativa que
+  // faltaba de los cinturones superados). Para quien no sigue los cinturones, nunca hay aviso.
+  app.get('/curriculum-notice', readLimit, async (request) => {
+    const studentId = requireStudentId(request)
+    return { complete: await isWushuStudent(pool, studentId) && await hasCurriculumNotice(pool, studentId) }
+  })
+
+  app.post('/curriculum-notice/acknowledge', writeLimit, async (request) => {
+    return acknowledgeCurriculumNotice(pool, requireStudentId(request))
+  })
+
+  app.post<{ Body: unknown }>('/electives', writeLimit, async (request, reply) => {
+    const studentId = await requireWushuStudentId(request)
+    const parsed = electiveInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Indica el cinturón y la forma.')
+    const created = await requestElective(pool, studentId, parsed.data.gradeId, parsed.data.formId)
+    return reply.code(201).send(created)
   })
 }

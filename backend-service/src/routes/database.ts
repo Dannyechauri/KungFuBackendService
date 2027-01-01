@@ -5,7 +5,14 @@ import { z } from 'zod'
 import { hashPassword, isBcryptHash, isEmailAvailable, MIN_PASSWORD_LENGTH } from '../auth/auth-service.js'
 import { currentUser, requireRole, Roles, type SessionUser } from '../domain/auth.js'
 import { inTransaction } from '../db/pool.js'
+import {
+  approveElective, assignElective, exemptMandatoryForm, listElectiveCandidates, listElectiveSlots, listPendingElectiveRequests, removeElective, removeFromCurriculum,
+} from '../domain/elective-forms.js'
 import { listExamReady } from '../domain/exam-readiness.js'
+import { isWushuStudent, leaveUnseenClasses, seesClassFully } from '../domain/class-visibility.js'
+import { knownFormBeltColumns, knownFormBeltJoin } from '../domain/known-form-belt.js'
+import { addOptionalForms, isBeltForm, removeOptionalForm, saveFormProgress } from '../domain/learning-forms.js'
+import { listSchoolTexts, saveTranslations } from '../domain/school-translations.js'
 import { ApiError } from '../errors.js'
 import {
   calendarActor,
@@ -34,7 +41,7 @@ type TableColumnInfo = {
 }
 
 const identifierPattern = /^[a-zA-Z_][a-zA-Z0-9_]*$/u
-const internalTables = new Set(['alumno_forma_omitida', 'api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
+const internalTables = new Set(['traducciones', 'alumno_forma_omitida', 'alumno_forma_optativa', 'api_sessions', 'flyway_schema_history', 'node_schema_history', 'excepciones_horario_recurrente'])
 const unlistedTables = new Set(['alumno_comentarios', 'asistencias_curso'])
 const blockedAllMutationTables = new Set(['alumno_comentarios', ...internalTables])
 const selfServiceTables = new Set(['asistencias_curso'])
@@ -46,7 +53,10 @@ const instructorReadableTables = new Set([
 ])
 // Datos personales de los alumnos que solo ve el administrador.
 const instructorHiddenColumns: Record<string, ReadonlySet<string>> = {
-  alumnos: new Set(['correo_electronico', 'fecha_nacimiento']),
+  // El tipo wushu / no wushu es solo para la gestión del admin; no se muestra a nadie más.
+  alumnos: new Set(['correo_electronico', 'fecha_nacimiento', 'es_wushu']),
+  // La visibilidad de los cursos también es una decisión del admin.
+  cursos: new Set(['visibilidad']),
 }
 
 function hiddenColumnsFor(user: SessionUser | null, tableName: string): ReadonlySet<string> {
@@ -60,11 +70,24 @@ function withoutColumns(row: Row, hidden: ReadonlySet<string>): Row {
   return Object.fromEntries(Object.entries(row).filter(([column]) => !hidden.has(column)))
 }
 
+const electiveId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const languageCode = z.string().regex(/^[a-z]{2}$/u)
+const translationsInput = z.object({
+  changes: z.array(z.object({ original: z.string().min(1).max(4000).refine((value) => value.trim() !== ''), text: z.string().trim().max(4000).nullable() }).strict()).min(1).max(300),
+}).strict()
+const electiveInput = z.object({ gradeId: electiveId, formId: electiveId }).strict()
+const exemptionInput = z.object({ gradeId: electiveId, formId: electiveId, substituteFormId: electiveId.nullish() }).strict()
+function parseElectiveId(value: string) {
+  const parsed = electiveId.safeParse(value)
+  if (!parsed.success) throw new ApiError(400, 'Identificador inválido.')
+  return parsed.data
+}
 const progressInput = z.object({ percent: z.number().int().min(0).max(100) }).strict()
 const knownFormsInput = z.object({
   formIds: z.array(z.union([z.string().regex(/^\d+$/u), z.number().int().positive()])).min(1).max(100),
   learnedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).refine((value) => !Number.isNaN(Date.parse(value)) && new Date(value).toISOString().startsWith(value)),
 }).strict()
+const optionalFormsInput = z.object({ formIds: z.array(electiveId).min(1).max(100) }).strict()
 const studentCommentInput = z.object({ comment: z.string().trim().min(1).max(4000) }).strict()
 
 function quoteIdentifier(value: string) {
@@ -231,7 +254,6 @@ function assertCanRead(user: SessionUser | null, tableName: string) {
 function assertCanMutate(user: SessionUser, tableName: string, operation: 'create' | 'update' | 'delete') {
   if (blockedAllMutationTables.has(tableName)) throw new ApiError(403, 'No se permite modificar esta tabla.')
   if (user.role === Roles.ADMIN) return
-  if (user.role === Roles.INSTRUCTOR && tableName === 'alumno_forma' && operation === 'delete') return
   if (operation !== 'update' && selfServiceTables.has(tableName)) return
   throw new ApiError(403, 'No tiene permisos para modificar estos datos.')
 }
@@ -354,6 +376,12 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
   const columns = await tableColumns(pool, tableName)
   const data = await preparePayload(tableName, payload, columns, true)
   if (!Object.keys(data).length) throw new ApiError(400, 'No hay columnas válidas para insertar.')
+  assertNoBeltOptional(tableName, data)
+
+  // «Wushu» es quien practica artes marciales chinas en la escuela, taichí incluido y con o sin cinturones.
+  // Una cuenta nueva lo es si trae estilo o cinturón; si no se sabe, entra como no wushu (ve menos, y el
+  // admin lo cambia en su ficha). Si al crearla se indica, se respeta.
+  if (tableName === 'alumnos') data.es_wushu ??= Boolean(data.id_grado ?? data.id_estilo_principal)
 
   if (tableName === 'asistencias_curso') {
     const actorColumns = ['id_alumno', 'id_instructor', 'id_administrador'].filter((key) => data[key] !== undefined && data[key] !== null)
@@ -384,11 +412,33 @@ async function insertRow(pool: Pool, tableName: string, payload: Row, user: Sess
     return saved ? withoutPasswordHash(saved) : undefined
   }
 
-  const result = await pool.query<Row>(
-    `INSERT INTO ${quoteIdentifier(tableName)} (${names.map(quoteIdentifier).join(', ')}) VALUES (${placeholders.join(', ')}) RETURNING *`,
-    values,
-  )
-  return result.rows[0] ? withoutPasswordHash(result.rows[0]) : undefined
+  return inTransaction(pool, async (client) => {
+    const result = await client.query<Row>(
+      `INSERT INTO ${quoteIdentifier(tableName)} (${names.map(quoteIdentifier).join(', ')}) VALUES (${placeholders.join(', ')}) RETURNING *`,
+      values,
+    )
+    if (!result.rows[0]) return undefined
+    await afterSaving(client, tableName, data, result.rows[0])
+    return withoutPasswordHash(result.rows[0])
+  })
+}
+
+/** Un cinturón solo tiene obligatorias: las opcionales son de cada alumno y se añaden en su ficha. */
+function assertNoBeltOptional(tableName: string, data: Row) {
+  if (tableName === 'grado_forma' && data.es_opcional === true) throw new ApiError(400, 'Las opcionales no van en un cinturón: se añaden en la ficha de cada alumno.')
+}
+
+/** Lo que arrastra guardar una fila, en la misma transacción. */
+async function afterSaving(client: PoolClient, tableName: string, data: Row, row: Row) {
+  // Quien deja de ver unas clases sale de las futuras.
+  if (tableName === 'alumnos' && (data.es_wushu !== undefined || data.es_instructor !== undefined)) await leaveUnseenClasses(client, { studentId: Number(row.id_alumno) })
+  if (tableName === 'cursos' && data.visibilidad !== undefined) await leaveUnseenClasses(client, { courseId: Number(row.id_curso) })
+  // Una forma que pasa a obligatoria de un cinturón deja de contar como optativa de ese cinturón: queda el
+  // hueco para elegir otra. Lo aprendido no se toca.
+  if (tableName === 'grado_forma' && row.es_opcional === false) {
+    const freed = await client.query<{ id_alumno: string }>('DELETE FROM alumno_forma_optativa WHERE id_grado = $1 AND id_forma = $2 RETURNING id_alumno::text', [row.id_grado, row.id_forma])
+    if (freed.rowCount) await client.query('DELETE FROM avisos_curriculo_completo WHERE id_alumno = ANY($1::bigint[]) AND fecha_confirmacion IS NULL', [freed.rows.map((item) => item.id_alumno)])
+  }
 }
 
 async function updateRow(pool: Pool, tableName: string, id: string, payload: Row, user: SessionUser) {
@@ -429,7 +479,8 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
     }
     await updateCalendarEvent(pool, Number(id), {
       courseId: Number(payload.id_curso ?? row.id_curso),
-      instructorId: Number(payload.id_instructor ?? row.id_instructor),
+      // «Sin asignar» en una que se quedó sin instructor: se deja como está.
+      ...(isBlank(payload.id_instructor) ? {} : { instructorId: Number(payload.id_instructor) }),
       ...(payload.id_sala === undefined
         ? {}
         : { roomId: payload.id_sala === null || payload.id_sala === '' ? null : Number(payload.id_sala) }),
@@ -446,7 +497,7 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
   if (tableName === 'horarios_recurrentes') {
     const patch = {
       ...(payload.id_curso === undefined ? {} : { courseId: Number(payload.id_curso) }),
-      ...(payload.id_instructor === undefined ? {} : { instructorId: Number(payload.id_instructor) }),
+      ...(isBlank(payload.id_instructor) ? {} : { instructorId: Number(payload.id_instructor) }),
       ...(payload.id_sala === undefined ? {} : { roomId: payload.id_sala === null || payload.id_sala === '' ? null : Number(payload.id_sala) }),
       ...(payload.dia_semana === undefined ? {} : { weekdays: [Number(payload.dia_semana)] }),
       ...(payload.hora_inicio === undefined ? {} : { startTime: String(payload.hora_inicio) }),
@@ -500,21 +551,25 @@ async function updateRow(pool: Pool, tableName: string, id: string, payload: Row
   const columns = await tableColumns(pool, tableName)
   const data = await preparePayload(tableName, payload, columns)
   if (!Object.keys(data).length) throw new ApiError(400, 'No hay columnas válidas para actualizar.')
+  assertNoBeltOptional(tableName, data)
 
   const names = Object.keys(data).sort()
   const values = names.map((name) => data[name])
   const setClause = names.map((name, index) => `${quoteIdentifier(name)} = $${index + 1}`).join(', ')
   const whereClause = keys.map((key, index) => `${quoteIdentifier(key)}::text = $${names.length + index + 1}`).join(' AND ')
-  const result = await pool.query<Row>(
-    `UPDATE ${quoteIdentifier(tableName)} SET ${setClause} WHERE ${whereClause} RETURNING *`,
-    [...values, ...ids],
-  )
-  if (!result.rows[0]) throw new ApiError(404, 'No se encontró el registro que se quería actualizar.')
-  // Si el administrador cambia la contraseña de un alumno, se cierran sus sesiones abiertas.
-  if (tableName === 'alumnos' && data.password_hash !== undefined) {
-    await pool.query("DELETE FROM api_sessions WHERE role = 'USER' AND user_id::text = $1", [ids[0]])
-  }
-  return withoutPasswordHash(result.rows[0])
+  return inTransaction(pool, async (client) => {
+    const result = await client.query<Row>(
+      `UPDATE ${quoteIdentifier(tableName)} SET ${setClause} WHERE ${whereClause} RETURNING *`,
+      [...values, ...ids],
+    )
+    if (!result.rows[0]) throw new ApiError(404, 'No se encontró el registro que se quería actualizar.')
+    // Si el administrador cambia la contraseña de un alumno, se cierran sus sesiones abiertas.
+    if (tableName === 'alumnos' && data.password_hash !== undefined) {
+      await client.query("DELETE FROM api_sessions WHERE role = 'USER' AND user_id::text = $1", [ids[0]])
+    }
+    await afterSaving(client, tableName, data, result.rows[0])
+    return withoutPasswordHash(result.rows[0])
+  })
 }
 
 async function instructorHasAssignments(db: Pool | PoolClient, instructorId: string) {
@@ -541,22 +596,24 @@ async function instructorHasAssignments(db: Pool | PoolClient, instructorId: str
   return result.rows[0]!.assigned
 }
 
-async function deleteInstructorAssignments(client: PoolClient, instructorId: string) {
-  await client.query(`
-    INSERT INTO excepciones_horario_recurrente (id_horario_recurrente, fecha_recurrencia)
-    SELECT id_horario_recurrente, fecha_recurrencia
-    FROM cursos_agendados
-    WHERE id_instructor = $1 AND id_horario_recurrente IS NOT NULL AND fecha_recurrencia IS NOT NULL
-    ON CONFLICT DO NOTHING
+// Al borrar a un instructor, sus clases y horarios (pasados y futuros) se quedan «sin instructor»:
+// se conserva el historial y el admin puede asignar a otro. Las que esperaban su aceptación dejan de
+// estar pendientes (ya no hay a quién preguntar) para que sigan saliendo en el calendario.
+async function unassignInstructorClasses(client: PoolClient, instructorId: string) {
+  await client.query("UPDATE cursos_agendados SET estado_instructor = 'ACEPTADO' WHERE id_instructor::text = $1 AND estado_instructor = 'PENDIENTE'", [instructorId])
+  await client.query('UPDATE cursos_agendados SET id_instructor = NULL WHERE id_instructor::text = $1', [instructorId])
+  await client.query("UPDATE horarios_recurrentes SET estado_instructor = 'ACEPTADO' WHERE id_instructor::text = $1 AND estado_instructor = 'PENDIENTE'", [instructorId])
+  await client.query('UPDATE horarios_recurrentes SET id_instructor = NULL WHERE id_instructor::text = $1', [instructorId])
+  await client.query('DELETE FROM instructor_estilo WHERE id_instructor::text = $1', [instructorId])
+}
+
+/** Si tiene clases u horarios propios (pasados o futuros): al borrarlo quedarán sin instructor. */
+async function instructorHasClassHistory(db: Pool | PoolClient, instructorId: string) {
+  const result = await db.query<{ history: boolean }>(`
+    SELECT EXISTS (SELECT 1 FROM cursos_agendados WHERE id_instructor::text = $1)
+      OR EXISTS (SELECT 1 FROM horarios_recurrentes WHERE id_instructor::text = $1) AS history
   `, [instructorId])
-  await client.query(`
-    DELETE FROM cursos_agendados
-    WHERE id_instructor = $1 OR id_horario_recurrente IN (
-      SELECT id_horario_recurrente FROM horarios_recurrentes WHERE id_instructor = $1
-    )
-  `, [instructorId])
-  await client.query('DELETE FROM horarios_recurrentes WHERE id_instructor = $1', [instructorId])
-  await client.query('DELETE FROM instructor_estilo WHERE id_instructor = $1', [instructorId])
+  return result.rows[0]!.history
 }
 
 async function deleteRow(pool: Pool, tableName: string, id: string, user: SessionUser, confirmAssignments = false) {
@@ -604,7 +661,7 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
       )
       const instructorId = instructor.rows[0]?.id_instructor
       if (instructorId) {
-        await deleteInstructorAssignments(client, instructorId)
+        await unassignInstructorClasses(client, instructorId)
         await client.query('DELETE FROM instructores WHERE id_instructor = $1', [instructorId])
         await client.query("UPDATE cursos_agendados SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
         await client.query("UPDATE horarios_recurrentes SET creador_rol = NULL, creador_id = NULL WHERE creador_rol = 'INSTRUCTOR' AND creador_id::text = $1", [studentId])
@@ -656,7 +713,7 @@ async function deleteRow(pool: Pool, tableName: string, id: string, user: Sessio
         throw new ApiError(409, 'Este instructor tiene clases, horarios o participaciones como instructor. Confirma su eliminación y vuelve a intentarlo.')
       }
       await client.query("SELECT set_config('kungfu.delete_instructor', 'true', true)")
-      await deleteInstructorAssignments(client, instructorId!)
+      await unassignInstructorClasses(client, instructorId!)
       await client.query(`
         DELETE FROM participaciones_evento pe USING cursos_agendados ca
         WHERE pe.id_curso_agendado = ca.id_curso_agendado
@@ -691,6 +748,22 @@ function defaultEndAt(value: string) {
   const wallClock = new Date(`${match[1]}T${match[2]}:${match[3]}:${match[4] ?? '00'}Z`)
   wallClock.setUTCMinutes(wallClock.getUTCMinutes() + 90)
   return `${wallClock.toISOString().slice(0, 19)}`
+}
+
+// En Datos, un instructor tampoco ve el detalle de las clases y horarios que no puede ver completos
+// (cursos «Nadie» que no da él): quedan el curso y las horas, sin instructor, sala ni descripción.
+const restrictedClassTables = new Set(['cursos_agendados', 'horarios_recurrentes'])
+async function withoutRestrictedClassDetails(pool: Pool, user: SessionUser | null, tableName: string, rows: Row[]) {
+  if (!user || user.role !== Roles.INSTRUCTOR || !restrictedClassTables.has(tableName) || !rows.length) return rows
+  const courses = await pool.query<{ id_curso: string; visibilidad: string }>('SELECT id_curso::text, visibilidad FROM cursos')
+  const visibility = new Map(courses.rows.map((course) => [course.id_curso, course.visibilidad]))
+  const viewer = { role: user.role, studentId: user.studentId ?? null, userId: user.userId, instructorId: user.instructorId ?? null }
+  const wushu = await isWushuStudent(pool, viewer.studentId)
+  return rows.map((row) => {
+    const target = { visibilidad: visibility.get(String(row.id_curso)), id_instructor: row.id_instructor, creador_rol: (row.creador_rol as string | null) ?? null, creador_id: (row.creador_id as string | number | null) ?? null }
+    if (seesClassFully(target, viewer, wushu)) return row
+    return { ...row, id_instructor: null, id_sala: null, descripcion: null, limite_participantes: null }
+  })
 }
 
 const readLimit = { config: { rateLimit: { max: 150, timeWindow: '1 minute' } } }
@@ -795,15 +868,17 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
   app.get<{ Params: { studentId: string } }>('/students/:studentId/known-forms', readLimit, async (request) => {
     requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
     const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
+    // Con el cinturón al que pertenece cada forma (currículum marcial), en el orden en que las aprendió.
     const result = await pool.query<Row>(`
       SELECT af.id_alumno::text, af.id_forma::text,
              to_char(af.fecha_aprendida, 'YYYY-MM-DD') AS fecha_aprendida,
-             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo
+             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo, ${knownFormBeltColumns}
       FROM alumno_forma af
       JOIN formas f ON f.id_forma = af.id_forma
       JOIN estilos e ON e.id_estilo = f.id_estilo
+      ${knownFormBeltJoin}
       WHERE af.id_alumno = $1
-      ORDER BY e.nombre, af.fecha_aprendida, f.nombre
+      ORDER BY e.nombre, af.fecha_aprendida, cinturon.orden_grado NULLS LAST, f.nombre
     `, [studentId])
     return result.rows
   })
@@ -814,7 +889,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     const result = await pool.query<Row>(`
       SELECT p.id_alumno::text, p.id_forma::text, p.porcentaje,
              to_char(p.fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion,
-             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo
+             f.nombre, f.descripcion, f.id_estilo::text, e.nombre AS estilo,
+             NOT ${isBeltForm('p.id_alumno', 'p.id_forma')} AS opcional
       FROM alumno_forma_progreso p
       JOIN formas f ON f.id_forma = p.id_forma
       JOIN estilos e ON e.id_estilo = f.id_estilo
@@ -829,7 +905,61 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
     const [instructorId] = parsePrimaryKeyValues(request.params.instructorId, 1)
     const instructor = await pool.query('SELECT 1 FROM instructores WHERE id_instructor::text = $1', [instructorId])
     if (!instructor.rowCount) throw new ApiError(404, 'No se encontró el instructor.')
-    return { hasAssignments: await instructorHasAssignments(pool, instructorId!) }
+    return {
+      hasAssignments: await instructorHasAssignments(pool, instructorId!),
+      hasClassHistory: await instructorHasClassHistory(pool, instructorId!),
+    }
+  })
+
+  // Lo que quedará «sin instructor» si se da de baja o se desactiva la cuenta de un alumno instructor:
+  // sus clases futuras activas y sus horarios habituales activos. Solo admin, para el aviso previo.
+  app.get<{ Params: { studentId: string } }>('/students/:studentId/instructor-load', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const [studentId] = parsePrimaryKeyValues(request.params.studentId, 1)
+    const result = await pool.query<{ id_instructor: string | null; clases: number; horarios: number }>(`
+      SELECT i.id_instructor::text,
+             (SELECT count(*)::int FROM cursos_agendados ca
+              WHERE ca.id_instructor = i.id_instructor AND ca.activo AND NOT ca.oculto_calendario
+                AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')) AS clases,
+             (SELECT count(*)::int FROM horarios_recurrentes hr
+              WHERE hr.id_instructor = i.id_instructor AND hr.activo
+                AND (hr.fecha_fin IS NULL OR hr.fecha_fin >= CURRENT_DATE)) AS horarios
+      FROM alumnos a
+      LEFT JOIN instructores i ON i.id_alumno = a.id_alumno
+      WHERE a.id_alumno::text = $1
+    `, [studentId])
+    const row = result.rows[0]
+    if (!row) throw new ApiError(404, 'No se encontró el alumno.')
+    return { instructorId: row.id_instructor === null ? null : Number(row.id_instructor), futureSessions: row.id_instructor === null ? 0 : row.clases, activeRules: row.id_instructor === null ? 0 : row.horarios }
+  })
+
+  // Clases futuras y horarios habituales cuyo instructor está de baja o desactivado: el admin elige a
+  // otro desde el calendario (en un horario, el cambio vale para todas las clases siguientes).
+  app.get('/classes/without-instructor', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const sessions = await pool.query(`
+      SELECT ca.id_curso_agendado::text, ca.id_horario_recurrente::text, c.nombre AS curso,
+             to_char(ca.fecha_hora, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora,
+             to_char(ca.fecha_hora_fin, 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_hora_fin,
+             i.id_instructor::text, i.nombre AS instructor_anterior
+      FROM cursos_agendados ca
+      JOIN cursos c ON c.id_curso = ca.id_curso
+      LEFT JOIN instructores i ON i.id_instructor = ca.id_instructor
+      WHERE COALESCE(NOT i.activo, TRUE) AND ca.activo AND NOT ca.oculto_calendario
+        AND ca.fecha_hora > (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Madrid')
+      ORDER BY ca.fecha_hora, ca.id_curso_agendado
+    `)
+    const rules = await pool.query(`
+      SELECT hr.id_horario_recurrente::text, c.nombre AS curso, hr.dia_semana,
+             to_char(hr.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(hr.hora_fin, 'HH24:MI') AS hora_fin,
+             i.id_instructor::text, i.nombre AS instructor_anterior
+      FROM horarios_recurrentes hr
+      JOIN cursos c ON c.id_curso = hr.id_curso
+      LEFT JOIN instructores i ON i.id_instructor = hr.id_instructor
+      WHERE COALESCE(NOT i.activo, TRUE) AND hr.activo AND (hr.fecha_fin IS NULL OR hr.fecha_fin >= CURRENT_DATE)
+      ORDER BY hr.dia_semana, hr.hora_inicio, hr.id_horario_recurrente
+    `)
+    return { sessions: sessions.rows, rules: rules.rows }
   })
 
   app.put<{ Params: { studentId: string; formId: string }; Body: unknown }>(
@@ -840,28 +970,98 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       const parsed = progressInput.safeParse(request.body ?? {})
       if (!parsed.success) throw new ApiError(400, 'El avance debe ser un número entero entre 0 y 100.')
 
-      const form = await pool.query<{ sabida: boolean }>(`
-        SELECT EXISTS (
-          SELECT 1 FROM alumno_forma af WHERE af.id_alumno = $1 AND af.id_forma = gf.id_forma
-        ) AS sabida
-        FROM alumnos a
-        JOIN grado_forma gf ON gf.id_grado = a.id_grado AND gf.id_forma = $2
-        WHERE a.id_alumno = $1
-      `, [studentId, formId])
-      if (!form.rows[0]) throw new ApiError(404, 'Esa forma no pertenece al grado actual del alumno.')
-      if (form.rows[0].sabida) throw new ApiError(409, 'Esa forma ya figura como sabida en la ficha del alumno.')
-
-      const result = await pool.query<{ porcentaje: number; fecha_actualizacion: string }>(`
-        INSERT INTO alumno_forma_progreso (id_alumno, id_forma, porcentaje)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (id_alumno, id_forma)
-        DO UPDATE SET porcentaje = EXCLUDED.porcentaje, fecha_actualizacion = CURRENT_TIMESTAMP
-        RETURNING porcentaje, to_char(fecha_actualizacion, 'YYYY-MM-DD') AS fecha_actualizacion
-      `, [studentId, formId, parsed.data.percent])
-      const row = result.rows[0]!
-      return { studentId: Number(studentId), formId: Number(formId), percent: Number(row.porcentaje), updatedOn: row.fecha_actualizacion }
+      return { studentId: Number(studentId), formId: Number(formId), ...await saveFormProgress(pool, studentId!, formId!, parsed.data.percent) }
     },
   )
+
+  // Opcionales de un alumno (sin cinturón, no cuentan para el examen): las añade y las quita el admin.
+  app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/learning-forms', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const parsed = optionalFormsInput.safeParse(request.body)
+    if (!parsed.success) throw new ApiError(400, 'Indica las formas (entre 1 y 100).')
+    return addOptionalForms(pool, parseElectiveId(request.params.studentId), parsed.data.formIds)
+  })
+
+  app.delete<{ Params: { studentId: string; formId: string } }>('/students/:studentId/learning-forms/:formId', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    return removeOptionalForm(pool, parseElectiveId(request.params.studentId), parseElectiveId(request.params.formId))
+  })
+
+  // Optativas de un alumno: el admin y los instructores las ven; solo el admin las pone, acepta,
+  // rechaza o quita (las reglas las aplica la base de datos, V50).
+  app.get<{ Params: { studentId: string } }>('/students/:studentId/electives', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
+    const studentId = parseElectiveId(request.params.studentId)
+    return listElectiveSlots(pool, studentId)
+  })
+
+  app.get<{ Params: { studentId: string }; Querystring: { gradeId?: string } }>(
+    '/students/:studentId/electives/candidates', readLimit, async (request) => {
+      requireRole(request, [Roles.ADMIN])
+      const studentId = parseElectiveId(request.params.studentId)
+      const gradeId = electiveId.safeParse(request.query.gradeId)
+      if (!gradeId.success) throw new ApiError(400, 'Indica el cinturón.')
+      return listElectiveCandidates(pool, studentId, gradeId.data)
+    },
+  )
+
+  app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/electives', writeLimit, async (request, reply) => {
+    requireRole(request, [Roles.ADMIN])
+    const studentId = parseElectiveId(request.params.studentId)
+    const parsed = electiveInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Indica el cinturón y la forma.')
+    return reply.code(201).send(await assignElective(pool, studentId, parsed.data.gradeId, parsed.data.formId))
+  })
+
+  app.post<{ Params: { studentId: string; formId: string } }>(
+    '/students/:studentId/electives/:formId/approve', writeLimit, async (request) => {
+      requireRole(request, [Roles.ADMIN])
+      const studentId = parseElectiveId(request.params.studentId)
+      const formId = parseElectiveId(request.params.formId)
+      return approveElective(pool, studentId, formId)
+    },
+  )
+
+  app.delete<{ Params: { studentId: string; formId: string } }>(
+    '/students/:studentId/electives/:formId', writeLimit, async (request) => {
+      requireRole(request, [Roles.ADMIN])
+      const studentId = parseElectiveId(request.params.studentId)
+      const formId = parseElectiveId(request.params.formId)
+      return removeElective(pool, studentId, formId)
+    },
+  )
+
+  // Traducciones de lo que escribe la escuela (solo admin): la lista completa y guardar varias a la vez.
+  app.get<{ Params: { language: string } }>('/translations/:language', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const language = languageCode.safeParse(request.params.language)
+    if (!language.success) throw new ApiError(400, 'Idioma no válido.')
+    return listSchoolTexts(pool, language.data)
+  })
+
+  app.put<{ Params: { language: string }; Body: unknown }>('/translations/:language', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    const language = languageCode.safeParse(request.params.language)
+    if (!language.success) throw new ApiError(400, 'Idioma no válido.')
+    const parsed = translationsInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Revisa las traducciones: entre 1 y 300 cada vez, de 4000 caracteres como máximo.')
+    return saveTranslations(pool, language.data, parsed.data.changes)
+  })
+
+  // Eximir de una obligatoria (solo admin), con su sustituta o dejando el hueco.
+  app.post<{ Params: { studentId: string }; Body: unknown }>('/students/:studentId/exemptions', writeLimit, async (request, reply) => {
+    requireRole(request, [Roles.ADMIN])
+    const studentId = parseElectiveId(request.params.studentId)
+    const parsed = exemptionInput.safeParse(request.body ?? {})
+    if (!parsed.success) throw new ApiError(400, 'Indica el cinturón y la forma.')
+    const { gradeId, formId, substituteFormId } = parsed.data
+    return reply.code(201).send(await exemptMandatoryForm(pool, studentId, gradeId, formId, substituteFormId ?? null))
+  })
+
+  app.get('/electives/pending', readLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    return listPendingElectiveRequests(pool)
+  })
 
   // Alumnos listos para examen (todas las obligatorias de su grado al 100 % o sabidas): admin e instructores.
   app.get('/students/exam-ready', readLimit, async (request) => {
@@ -887,7 +1087,14 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       ON CONFLICT DO NOTHING
       RETURNING id_forma::text
     `, [studentId, formIds, parsed.data.learnedOn])
+    // Lo que consta como sabido deja de estar eximido.
+    await pool.query('DELETE FROM alumno_forma_omitida WHERE id_alumno = $1 AND id_forma = ANY($2::bigint[])', [studentId, formIds])
     return { added: result.rows.map((row) => row.id_forma), alreadyKnown: formIds.filter((id) => !result.rows.some((row) => row.id_forma === id)) }
+  })
+
+  app.delete<{ Params: { studentId: string; formId: string } }>('/students/:studentId/known-forms/:formId', writeLimit, async (request) => {
+    requireRole(request, [Roles.ADMIN])
+    return removeFromCurriculum(pool, parseElectiveId(request.params.studentId), parseElectiveId(request.params.formId))
   })
 
   app.get<{ Params: { tableName: string } }>('/tables/:tableName/columns', readLimit, async (request) => {
@@ -914,7 +1121,8 @@ export const databaseRoutes: FastifyPluginAsync<DatabaseRoutesOptions> = async (
       const filter = tableName === 'cursos_agendados' ? ' WHERE NOT oculto_calendario' : ''
       const result = await pool.query<Row>(`SELECT * FROM ${quoteIdentifier(tableName)}${filter}${order} LIMIT $1`, [limit])
       const hidden = hiddenColumnsFor(user, tableName)
-      return result.rows.map((row) => withoutColumns(withoutPasswordHash(row), hidden))
+      const rows = await withoutRestrictedClassDetails(pool, user, tableName, result.rows)
+      return rows.map((row) => withoutColumns(withoutPasswordHash(row), hidden))
     },
   )
 

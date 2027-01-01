@@ -3,6 +3,7 @@ import type { Pool } from 'pg'
 import { z } from 'zod'
 
 import { mayManageSchedule, mayManageSchoolData, requireRole, requireUser, Roles, type SessionUser } from '../domain/auth.js'
+import { assertSeesClassFully } from '../domain/class-visibility.js'
 import { ApiError } from '../errors.js'
 import { joinEvent, leaveEvent, listEventParticipants } from '../agenda/participation-service.js'
 import {
@@ -67,6 +68,7 @@ const courseInput = z.object({
   tema: z.string().trim().min(1).max(120),
   descripcion: z.string().trim().max(255).nullable().optional(),
   tipo_curso: z.enum(['HABITUAL', 'CURSO_ESPECIAL']),
+  visibilidad: z.enum(['TODOS', 'WUSHU', 'NO_WUSHU', 'NADIE']).optional(),
 }).strict()
 const coursePatch = courseInput.partial().strict().refine((value) => Object.keys(value).length > 0)
 
@@ -131,6 +133,10 @@ const writeLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } 
 // pero corta el apuntarse y desapuntarse sin fin.
 const participationLimit = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }
 
+function viewerOf(user: SessionUser) {
+  return { role: user.role, studentId: user.studentId ?? null, userId: user.userId, instructorId: user.instructorId ?? null }
+}
+
 export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (app, { pool }) => {
   app.get('/instructors', readLimit, async (request) => {
     requireRole(request, [Roles.ADMIN, Roles.INSTRUCTOR])
@@ -162,8 +168,8 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
   })
 
   app.get('/courses', readLimit, async (request) => {
-    requireUser(request)
-    return listCalendarCourses(pool)
+    const user = requireUser(request)
+    return listCalendarCourses(pool, viewerOf(user))
   })
 
   app.post<{ Body: unknown }>('/courses', writeLimit, async (request, reply) => {
@@ -186,12 +192,7 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
       throw new ApiError(400, 'Indica el inicio y el final del intervalo con from y to.')
     }
     const roomId = request.query.roomId === undefined ? undefined : parseId(request.query.roomId)
-    return listCalendarEvents(pool, request.query.from, request.query.to, roomId, {
-      role: user.role,
-      studentId: user.studentId ?? null,
-      userId: user.userId,
-      instructorId: user.instructorId ?? null,
-    })
+    return listCalendarEvents(pool, request.query.from, request.query.to, roomId, viewerOf(user))
   })
 
   app.get('/event-notifications', readLimit, async (request) => {
@@ -241,12 +242,16 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
   app.get<{ Params: { id: string } }>('/events/:id/participants', readLimit, async (request) => {
     const user = requireUser(request)
     if (!mayManageSchedule(user.role)) throw new ApiError(403, 'Solo administradores e instructores pueden ver la lista de participantes.')
-    return listEventParticipants(pool, parseId(request.params.id))
+    const eventId = parseId(request.params.id)
+    await assertSeesClassFully(pool, eventId, viewerOf(user))
+    return listEventParticipants(pool, eventId)
   })
 
   app.post<{ Params: { id: string }; Body: unknown }>('/events/:id/participation', participationLimit, async (request) => {
     const user = requireUser(request)
     const input = parseBody(participationInput, request.body ?? {})
+    // Quien no puede ver la clase completa tampoco se puede apuntar.
+    await assertSeesClassFully(pool, parseId(request.params.id), viewerOf(user))
     return joinEvent(pool, {
       studentId: user.studentId ?? null,
       instructorId: user.instructorId ?? null,
@@ -283,7 +288,7 @@ export const calendarRoutes: FastifyPluginAsync<CalendarRoutesOptions> = async (
   app.get('/recurring-rules', readLimit, async (request) => {
     const user = requireUser(request)
     if (!mayManageSchedule(user.role)) throw new ApiError(403, 'Solo administradores e instructores pueden gestionar horarios habituales.')
-    return listRecurringRules(pool, calendarActor(user))
+    return listRecurringRules(pool, viewerOf(user))
   })
 
   app.post<{ Body: unknown }>('/recurring-rules', writeLimit, async (request, reply) => {
